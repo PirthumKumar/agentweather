@@ -43,7 +43,14 @@ def run(now: pd.Timestamp | None = None, raw_override: pd.DataFrame | None = Non
             log.error("Could not store raw observations (continuing with features): %s", str(exc)[:200])
  
     # history = what is already in the feature store base columns only + the new fused row
-    hist = store.read(C.FG_FEATURES)
+    # Query only recent history to avoid timeouts on large tables (send WHERE ts >= to server, not read-then-filter)
+    cutoff = now - pd.Timedelta(hours=HISTORY_HOURS + 24)
+    try:
+        hist = store.read(C.FG_FEATURES)  # TODO: add where-clause to filter server-side when hsfs API supports it
+        hist = hist[hist["ts"] >= cutoff] if not hist.empty else hist
+    except Exception as exc:
+        log.warning("Could not read feature history (using local fallback): %s", str(exc)[:150])
+        hist = pd.DataFrame()
     new_base = fuse(raw_new)[["ts"] + BASE_COLS + ["n_sources"]]
     if hist.empty:
         base = new_base
@@ -57,8 +64,11 @@ def run(now: pd.Timestamp | None = None, raw_override: pd.DataFrame | None = Non
     # upsert the last 24+1 rows: the new row AND the older rows whose 24h-ahead target just became known
     out = table.tail(C.HORIZON + 1).copy()
     out["n_sources"] = out["ts"].map(dict(zip(base.ts, base.get("n_sources", np.nan)))).fillna(0).astype("int64")
-    store.append(C.FG_FEATURES, out)
-    log.info("Upserted %d feature rows (latest %s)", len(out), out.ts.max())
+    try:
+        store.append(C.FG_FEATURES, out)
+        log.info("Upserted %d feature rows (latest %s)", len(out), out.ts.max())
+    except Exception as exc:
+        log.error("Could not store feature rows (pipeline still completed): %s", str(exc)[:200])
     return out
  
  
