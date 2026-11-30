@@ -8,4 +8,4 @@ python-dotenv>=1.0
 hopsworks>=4.2
 delta-spark
 confluent-kafka>=2.1
-deltalake>=2.3
+deltalake>=1.0,<2.0
