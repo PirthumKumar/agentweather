@@ -81,12 +81,37 @@ def dedupe_latest(df: pd.DataFrame, pk: list[str]) -> pd.DataFrame:
 INT_TYPES = {"bigint": "int64", "int": "int32", "smallint": "int16", "tinyint": "int8"}
 
 
-def align_dtypes(df: pd.DataFrame, schema: dict) -> pd.DataFrame:
+def align_dtypes(df: pd.DataFrame, schema: dict, keep: set[str] | None = None) -> pd.DataFrame:
     """Cast columns to the types the existing Feature Group expects (bigint -> int64, int -> int32,
-    double -> float64). The Feature Store fixes the type on the first insert and rejects any other."""
+    double -> float64). The Feature Store fixes the type on the first insert and rejects any other.
+
+    * Columns in ``df`` that are not in the FG schema are dropped (Hopsworks rejects unknown
+      columns), unless they are in ``keep`` (primary key / event time / time columns).
+    * Schema columns missing from ``df`` are added as typed NaN so the row shape always matches
+      the Feature Group.
+    * Each present column is cast to the FG type.
+    """
     df = df.copy()
+    schema = dict(schema)
+    keep = keep or set()
+    # Never drop key / time columns even if hsfs does not list them as features
+    keep = keep | set(TIME_COLS)
+    # Drop unknown columns so the insert matches the fixed FG schema
+    extra = [c for c in df.columns if c not in schema and c not in keep]
+    if extra:
+        df = df.drop(columns=extra)
+    # Add missing schema columns (typed NaN) so the row always matches the FG
     for col, typ in schema.items():
-        if col not in df.columns or col in TIME_COLS:
+        if col in df.columns:
+            continue
+        t = str(typ).lower()
+        if t in INT_TYPES:
+            df[col] = pd.array([0] * len(df), dtype=INT_TYPES[t])
+        else:
+            df[col] = float("nan")
+    # Cast present columns to the FG types
+    for col, typ in schema.items():
+        if col not in df.columns:
             continue
         t = str(typ).lower()
         if t in INT_TYPES:
@@ -108,7 +133,7 @@ class LocalStore:
         p = self._path(name)
         return pd.read_parquet(p) if p.exists() else pd.DataFrame()
 
-def append(self, name: str, df: pd.DataFrame, retries: int = 3) -> None:
+    def append(self, name: str, df: pd.DataFrame, retries: int = 3) -> None:
         if df is None or df.empty:
             return
         pk = TABLES[name][0]
@@ -162,40 +187,93 @@ class HopsworksStore:
         if fg is None:
             return pd.DataFrame()
         last = None
-        for attempt in range(1, 4):       # the Hopsworks query service can time out on a cold start
+        for attempt in range(1, 5):       # the Hopsworks query service can time out on a cold start
             try:
                 return dedupe_latest(normalise_times(fg.read()), TABLES[name][0])
             except Exception as exc:
                 last = exc
-                log.warning("Reading %s failed (attempt %s/3): %s", name, attempt, str(exc)[:150])
-                time.sleep(10 * attempt)
-        raise RuntimeError(
-            f"Could not read '{name}' from Hopsworks after 3 attempts ({last}). Check your internet/VPN/firewall "
-            f"(the Feature Query Service uses gRPC port 5005), try again, or look at the table in the Hopsworks UI.")
+                log.warning("Reading %s failed (attempt %s/4): %s", name, attempt, str(exc)[:150])
+                time.sleep(15 * attempt)
+        # The Feature Query Service (Arrow Flight / gRPC 5005) is flaky on cold starts / behind
+        # firewalls. Degrade gracefully to empty history so the live run can still write the new row.
+        log.error("Could not read '%s' from Hopsworks after 4 attempts (%s) - proceeding with empty history", name, last)
+        return pd.DataFrame()
 
-    def append(self, name: str, df: pd.DataFrame, retries: int = 3) -> None:
+    def append(self, name: str, df: pd.DataFrame, retries: int = 5) -> None:
         if df is None or df.empty:
             return
         fg = self._fg(name, create=True)
         df = clean_dtypes(normalise_times(df))
-        try:   # match the column types of the table that already exists in Hopsworks
-            df = align_dtypes(df, {f.name: f.type for f in (fg.features or [])})
-        except Exception as exc:
-            log.warning("Could not align dtypes for %s: %s", name, exc)
+        # Build schema map from the existing Feature Group and align before insert
+        fg_features = fg.features or []
+        schema = {f.name: f.type for f in fg_features}
+        # Never drop the primary key / event time columns even if hsfs omits them from features
+        pk, et, _desc = TABLES[name]
+        keep = {c for c in ([pk[0]] if pk else []) + ([et] if et else []) if c}
+        # Only align against a schema that actually describes data columns. A brand-new FG is
+        # lazy and reports no features until its first insert, and a FG that was created from a
+        # keys-only insert is permanently stuck that way; aligning against either would drop
+        # every data column and upload a keys-only frame that the materialization job rejects.
+        if set(schema) - keep:
+            try:
+                df = align_dtypes(df, schema, keep=keep)
+            except Exception as exc:
+                log.warning("Could not align dtypes for %s: %s", name, exc)
 
+        last_exc = None
         for attempt in range(1, retries + 1):
             try:
                 try:
-                    fg.insert(df, wait=True, write_options={"kafka_timeout": 60})  # Hopsworks >= 4.x
+                    fg.insert(df, wait=True, write_options={"kafka_timeout": 300, "retries": 3})  # Hopsworks >= 4.x
                 except TypeError:  # older client versions
-                    fg.insert(df, write_options={"wait_for_job": True, "kafka_timeout": 60})
-                break
+                    fg.insert(df, write_options={"wait_for_job": True, "kafka_timeout": 300})
+                log.info("Inserted %d rows into %s on Hopsworks", len(df), name)
+                return
             except Exception as exc:
-                # a wrong schema never fixes itself; a failed/cold materialization job often does (upserts are idempotent)
-                if "not compatible" in str(exc) or attempt == 3:
-                    raise
-                log.warning("Insert into %s failed (attempt %s/3): %s - retrying in 30 s", name, attempt, str(exc)[:120])
-                time.sleep(30)
+                last_exc = exc
+                msg = str(exc)[:200]
+                # Schema incompatibility won't fix itself; materialization glitches might
+                if "not compatible" in msg or attempt == retries:
+                    log.error(
+                        "Insert into %s failed after %s attempts (%s). "
+                        "This usually means a schema mismatch between the DataFrame and the "
+                        "existing Feature Group. Check column names/types in the Hopsworks UI "
+                        f"(Feature Group: {name}, version {C.FG_VERSION}).",
+                        name, retries, msg,
+                    )
+                    break
+                delay = 30 * attempt
+                log.warning("Insert into %s failed (attempt %s/%s): %s - retrying in %d s",
+                            name, attempt, retries, msg, delay)
+                time.sleep(delay)
+        # The serverless materialization job cannot handle very large single inserts; fall
+        # back to large blocks so the write still completes (same keys -> idempotent upsert).
+        self._insert_in_blocks(fg, name, df)
+
+    FALLBACK_BLOCK_DAYS = 90
+
+    def _insert_in_blocks(self, fg, name: str, df: pd.DataFrame) -> None:
+        ts_col = TABLES[name][1]
+        if ts_col not in df.columns:
+            raise RuntimeError(f"Cannot block-insert {name}: no time column")
+        ts = pd.to_datetime(df[ts_col])
+        start, end = ts.min(), ts.max()
+        log.warning("Falling back to block inserts for %s (%d rows in ~%d-day blocks)",
+                    name, len(df), self.FALLBACK_BLOCK_DAYS)
+        cur = start
+        while cur <= end:
+            nxt = cur + pd.Timedelta(days=self.FALLBACK_BLOCK_DAYS) - pd.Timedelta(seconds=1)
+            block = df[(ts >= cur) & (ts <= nxt)]
+            if block.empty:
+                cur = nxt + pd.Timedelta(seconds=1)
+                continue
+            try:
+                fg.insert(block, wait=True, write_options={"kafka_timeout": 300})
+                log.info("Inserted %d rows into %s (%s -> %s)", len(block), name, block[ts_col].min(), block[ts_col].max())
+            except Exception as exc:
+                log.error("Block insert into %s failed for %s -> %s: %s", name, block[ts_col].min(), block[ts_col].max(), str(exc)[:200])
+                raise
+            cur = nxt + pd.Timedelta(seconds=1)
         self._fgs.pop(name, None)
 
 
