@@ -1,5 +1,4 @@
-"""Open-Meteo (free, no API key): weather + air quality INCLUDING history. Prefix: om_
-
+"""
 Used (1) as a third live source and (2) as the main source for the historical backfill,
 because OpenWeather's free plan has no historical weather and AQICN has no history at all.
 """
