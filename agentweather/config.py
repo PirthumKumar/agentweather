@@ -76,6 +76,18 @@ SEQ_LEN = 24                    # LSTM input window (hours)
 MIN_TRAIN_ROWS = 24 * 21        # refuse to train on < 3 weeks of data
 LSTM_MAX_ROWS = 24 * 365        # LSTM uses at most the newest year of training rows (keeps CI training fast)
 SEED = 42
+
+# ----------------------------------------------------------------------------- data quality
+# AQI is reported on different scales by different providers, so the target must come from ONE
+# definition. om_aqi (Open-Meteo, dominant-pollutant US AQI) and aq_aqi (AQICN station, US AQI)
+# are compatible. ow_aqi is derived from OpenWeather's PM2.5, whose readings disagree with
+# Open-Meteo by ~5x (validation.source_agreement flags it), so it is excluded from the target.
+AQI_FUSION_COLS = [c.strip() for c in (os.getenv("AQI_FUSION_COLS") or "om_aqi,aq_aqi").split(",") if c.strip()]
+# Gap between train and validation. Must exceed HORIZON so no training row's 24h-ahead target
+# falls inside the validation window (that overlap silently inflates validation scores).
+PURGE_HOURS = _i("PURGE_HOURS", HORIZON + 1)
+# Exclude imputed hours (and the 24h around them) from training: their features/targets are fabricated.
+DROP_IMPUTED = (os.getenv("DROP_IMPUTED") or "1") != "0"
  
 # ----------------------------------------------------------------------------- drift
 PSI_THRESHOLD = _f("PSI_THRESHOLD", 0.25)          # >0.25 = significant shift
