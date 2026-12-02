@@ -63,7 +63,10 @@ def test_no_future_leakage_in_features():
  
  
 def test_training_frame_complete():
-    tf = training_frame(build_feature_table(_base()))
+    # gaps=False: the imputed-hour exclusion is exercised separately in test_quality, and the
+    # synthetic gaps would otherwise remove most of a 30-day sample.
+    b = fuse(make_raw(30, end="2026-10-01 00:00", gaps=False))[["ts"] + BASE_COLS]
+    tf = training_frame(build_feature_table(b))
     assert not tf[FEATURE_COLS + TARGET_COLS].isna().any().any() and len(tf) > 400
  
  
