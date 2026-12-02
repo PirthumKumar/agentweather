@@ -13,9 +13,11 @@ import os
  
 import numpy as np
 import pandas as pd
- 
+
+from .. import config as C
+
 FUSION_MAP = {
-    "aqi": ["aq_aqi", "ow_aqi", "om_aqi"],
+    "aqi": list(C.AQI_FUSION_COLS),
     "temp": ["ow_temp", "om_temp"],
     "precip_mm": ["ow_precip", "om_precip"],
     "humidity": ["ow_humidity", "om_humidity"],
