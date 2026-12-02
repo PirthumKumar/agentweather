@@ -21,7 +21,10 @@ def _derived_names() -> list[str]:
     return cols
  
  
-FEATURE_COLS = CORE + ["rain", "wind_dir_sin", "wind_dir_cos"] + TIME_FEATS + _derived_names() + ["n_imputed"]
+# `n_imputed` is deliberately NOT a feature: rows built from imputed values are dropped from
+# training (see training_frame), so it would be a constant 0 column. It stays in the table as
+# data-quality metadata.
+FEATURE_COLS = CORE + ["rain", "wind_dir_sin", "wind_dir_cos"] + TIME_FEATS + _derived_names()
 TARGET_COLS = [f"target_{m}" for m in C.METRICS]
  
  
@@ -97,9 +100,55 @@ def build_feature_table(base: pd.DataFrame) -> pd.DataFrame:
     return add_targets(add_features(impute(base)))
  
  
+def contaminated_mask(feats: pd.DataFrame, horizon: int = C.HORIZON) -> pd.Series:
+    """True for rows whose features or targets were built from an imputed value.
+
+    An imputed hour at time u is fabricated, so it spoils three groups of rows:
+      * row u itself (its features are the imputed values)
+      * rows u .. u+23 (the lag/rolling windows reaching back to u)
+      * row u-horizon (its target is the value at u)
+    """
+    imp = (feats["n_imputed"] > 0).to_numpy()
+    bad = imp.copy()
+    for k in range(1, horizon + 1):
+        bad[k:] |= imp[:-k]
+        bad[:-k] |= imp[k:]
+    return pd.Series(bad, index=feats.index)
+
+
 def training_frame(feats: pd.DataFrame) -> pd.DataFrame:
-    """Rows with complete features AND targets (i.e. everything except newest 24 h)."""
-    return feats.dropna(subset=FEATURE_COLS + TARGET_COLS).reset_index(drop=True)
+    """Rows with complete features AND targets (i.e. everything except newest 24 h).
+
+    Imputed hours and the rows whose lags/targets touch them are dropped when C.DROP_IMPUTED
+    is set, so the model never learns from fabricated values.
+    """
+    d = feats.sort_values("ts").reset_index(drop=True)
+    if C.DROP_IMPUTED and "n_imputed" in d.columns:
+        d = d[~contaminated_mask(d)]
+    return d.dropna(subset=FEATURE_COLS + TARGET_COLS).reset_index(drop=True)
+
+
+def time_split(feats: pd.DataFrame, val_days: int = C.VAL_DAYS,
+               purge_hours: int = C.PURGE_HOURS) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Chronological (train, validation) split with a purge gap.
+
+    The last `val_days` of the table become validation. `purge_hours` rows before the
+    validation window are dropped from training: their 24h-ahead targets point into
+    validation, which would leak future values into the training set.
+    """
+    d = feats.sort_values("ts").reset_index(drop=True)
+    if d.empty:
+        raise ValueError("time_split: empty feature table")
+    val_start = d["ts"].max() - pd.Timedelta(days=val_days)
+    train_cut = val_start - pd.Timedelta(hours=purge_hours)
+    train = d[d["ts"] < train_cut]
+    val = d[d["ts"] >= val_start]
+    if train.empty or val.empty:
+        raise ValueError(
+            f"time_split: not enough data for val_days={val_days}, purge_hours={purge_hours} "
+            f"({len(train)} train / {len(val)} val rows)"
+        )
+    return train.reset_index(drop=True), val.reset_index(drop=True)
  
  
 def decode_wind_dir(sin_v: float, cos_v: float) -> float:
