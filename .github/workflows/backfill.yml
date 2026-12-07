@@ -14,9 +14,11 @@ jobs:
       CITY_NAME: ${{ vars.CITY_NAME || 'Karachi' }}
       CITY_LAT: ${{ vars.CITY_LAT || '24.8608' }}
       CITY_LON: ${{ vars.CITY_LON || '67.0104' }}
+      FG_VERSION: ${{ vars.FG_VERSION || '1' }}
+      FG_TIME_TRAVEL: ${{ vars.FG_TIME_TRAVEL || 'HUDI' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: { python-version: "3.11", cache: pip }
       - run: pip install -r requirements.txt
       - run: python -m agentweather.pipelines.backfill --days ${{ github.event.inputs.days }}

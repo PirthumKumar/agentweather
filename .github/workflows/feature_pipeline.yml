@@ -27,6 +27,8 @@ env:
   GROQ_FALLBACK_MODEL: ${{ vars.GROQ_FALLBACK_MODEL || '' }}
   # --- drift settings (change temporarily to demo drift)
   PSI_THRESHOLD: ${{ vars.PSI_THRESHOLD || '0.25' }}
+  FG_VERSION: ${{ vars.FG_VERSION || '1' }}
+  FG_TIME_TRAVEL: ${{ vars.FG_TIME_TRAVEL || 'HUDI' }}
   MODEL_DRIFT_RATIO: ${{ vars.MODEL_DRIFT_RATIO || '1.5' }}
   RETRAIN_COOLDOWN_HOURS: ${{ vars.RETRAIN_COOLDOWN_HOURS || '12' }}
  
@@ -35,8 +37,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: { python-version: "3.11", cache: pip }
       - run: pip install -r requirements.txt
       - name: Feature pipeline (fetch -> fuse -> impute -> features -> Feature Store)
