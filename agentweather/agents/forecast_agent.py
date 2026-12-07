@@ -1,0 +1,81 @@
+"""Forecast Agent: latest features + champion models -> 24h-ahead forecast of every metric -> ledger."""
+from __future__ import annotations
+ 
+import logging
+ 
+import pandas as pd
+ 
+from .. import config as C
+from ..features.engineering import decode_wind_dir
+from ..models.base import NaiveModel
+from .logs import RunLog, utcnow
+ 
+log = logging.getLogger(__name__)
+HISTORY_ROWS = 24 * 14
+ 
+ 
+def load_recent_features(store, rows: int = HISTORY_ROWS) -> pd.DataFrame:
+    df = store.read(C.FG_FEATURES)
+    if df.empty:
+        raise RuntimeError("No features in the store - run the backfill / feature pipeline first")
+    df = df.sort_values("ts").drop_duplicates("ts", keep="last").tail(rows).set_index("ts").asfreq("h")
+    return df
+ 
+ 
+def predict_dict(df: pd.DataFrame, registry, origin: pd.Timestamp, run_log: RunLog | None = None):
+    """Return ({metric: value}, {metric: (model_name, version, family)}) for one origin."""
+    raw, used = {}, {}
+    for metric in C.METRICS:
+        model, info = registry.get_champion(metric)
+        if model is None:
+            if run_log:
+                run_log.failure("forecast_agent", "model", "no_champion",
+                                f"No registered model for {metric}; using naive baseline", resolution="naive fallback")
+            model, info = NaiveModel(metric), {"model_name": "naive_24h", "version": 0, "family": "baseline"}
+        try:
+            raw[metric] = float(model.predict_origins(df, pd.DatetimeIndex([origin])).iloc[0])
+        except Exception as exc:
+            if run_log:
+                run_log.failure("forecast_agent", "model", "predict_error", f"{metric}: {exc!r}", resolution="naive fallback")
+            raw[metric] = float(NaiveModel(metric).predict_origins(df, pd.DatetimeIndex([origin])).iloc[0])
+            info = {"model_name": "naive_24h", "version": 0, "family": "baseline"}
+        used[metric] = (info.get("model_name"), int(info.get("version", 0)), info.get("family"))
+    return raw, used
+ 
+ 
+def to_forecast_dict(raw: dict) -> dict:
+    """Human-facing forecast: wind direction decoded from sin/cos, rain flag -> probability."""
+    return {
+        "aqi": raw["aqi"], "temp": raw["temp"], "precip_mm": raw["precip_mm"], "rain_prob": raw["rain"],
+        "humidity": raw["humidity"], "uv": raw["uv"], "wind_speed": raw["wind_speed"],
+        "wind_dir": decode_wind_dir(raw["wind_dir_sin"], raw["wind_dir_cos"]),
+    }
+ 
+ 
+def ledger_rows(origin: pd.Timestamp, raw: dict, used: dict) -> list[dict]:
+    rows = []
+    for metric, value in raw.items():
+        name, version, family = used[metric]
+        rows.append({"forecast_id": f"{origin:%Y%m%d%H}_{metric}", "issued_at": origin,
+                     "target_ts": origin + pd.Timedelta(hours=C.HORIZON), "metric_name": metric,
+                     "forecast_value": float(value), "model_name": name, "model_version": version,
+                     "model_family": family, "written_at": utcnow()})
+    return rows
+ 
+ 
+def run(store, registry, run_log: RunLog) -> dict:
+    df = load_recent_features(store)
+    origin = df.index.max()
+    age_h = (pd.Timestamp(utcnow()) - origin) / pd.Timedelta(hours=1)
+    msg_extra = ""
+    if age_h > 3:
+        run_log.failure("forecast_agent", "data", "stale_features",
+                        f"Newest features are {age_h:.1f} h old (origin {origin})", resolution="forecast from stale data")
+        msg_extra = f" (WARNING: features {age_h:.0f} h old)"
+    raw, used = predict_dict(df, registry, origin, run_log)
+    for r in ledger_rows(origin, raw, used):
+        run_log.add(C.FG_LEDGER, **r)
+    fc = to_forecast_dict(raw)
+    return {"origin": origin, "target_ts": origin + pd.Timedelta(hours=C.HORIZON), "forecast": fc,
+            "raw_forecast": raw, "models_used": {m: u[0] for m, u in used.items()},
+            "message": f"Forecast for {origin + pd.Timedelta(hours=C.HORIZON)} UTC issued from {origin} UTC{msg_extra}"}
