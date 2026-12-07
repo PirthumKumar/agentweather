@@ -1,0 +1,64 @@
+name: hourly-ingestion-and-agents
+ 
+on:
+  schedule:
+    - cron: "7 * * * *"        # every hour at minute 07 (UTC)
+  workflow_dispatch: {}
+ 
+concurrency:
+  group: hourly-pipeline
+  cancel-in-progress: false
+ 
+env:
+  HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+  HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
+  OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
+  AQICN_TOKEN: ${{ secrets.AQICN_TOKEN }}
+  GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+  ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+  # --- city (defaults = Karachi); override with repository Variables
+  CITY_NAME: ${{ vars.CITY_NAME || 'Karachi' }}
+  CITY_LAT: ${{ vars.CITY_LAT || '24.8608' }}
+  CITY_LON: ${{ vars.CITY_LON || '67.0104' }}
+  LOCAL_UTC_OFFSET_HOURS: ${{ vars.LOCAL_UTC_OFFSET_HOURS || '5' }}
+  REPORT_HOUR_UTC: ${{ vars.REPORT_HOUR_UTC || '1' }}
+  AQICN_STATION: ${{ vars.AQICN_STATION || '@11790' }}
+  GROQ_MODEL: ${{ vars.GROQ_MODEL || '' }}
+  GROQ_FALLBACK_MODEL: ${{ vars.GROQ_FALLBACK_MODEL || '' }}
+  # --- drift settings (change temporarily to demo drift)
+  PSI_THRESHOLD: ${{ vars.PSI_THRESHOLD || '0.25' }}
+  MODEL_DRIFT_RATIO: ${{ vars.MODEL_DRIFT_RATIO || '1.5' }}
+  RETRAIN_COOLDOWN_HOURS: ${{ vars.RETRAIN_COOLDOWN_HOURS || '12' }}
+ 
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - run: pip install -r requirements.txt
+      - name: Feature pipeline (fetch -> fuse -> impute -> features -> Feature Store)
+        run: python -m agentweather.pipelines.feature_pipeline
+ 
+  agents:
+    needs: ingest                      # Forecast Agent runs AFTER ingestion
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write                   # lets the Drift Agent dispatch the training workflow
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - name: Install (CPU torch keeps the install fast)
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements-pipeline.txt
+      - name: LangGraph run (Forecast -> Alert -> Weather Report -> Drift)
+        run: python -m agentweather.pipelines.agent_run

@@ -1,0 +1,38 @@
+name: training
+ 
+on:
+  schedule:
+    - cron: "30 20 * * *"              # daily 20:30 UTC (= 01:30 in Karachi, quiet hours)
+  workflow_dispatch:                    # manual run AND the Drift Agent's API call
+    inputs:
+      reason:
+        description: "Why is training running?"
+        default: "manual"
+  repository_dispatch:
+    types: [drift-retrain]
+ 
+concurrency:
+  group: training
+  cancel-in-progress: false
+ 
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+      HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
+      CITY_NAME: ${{ vars.CITY_NAME || 'Karachi' }}
+      CITY_LAT: ${{ vars.CITY_LAT || '24.8608' }}
+      CITY_LON: ${{ vars.CITY_LON || '67.0104' }}
+      VAL_DAYS: ${{ vars.VAL_DAYS || '30' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - name: Install
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements-pipeline.txt
+      - name: Train, compare with baseline, promote only if better
+        run: python -m agentweather.pipelines.training_pipeline --reason "${{ github.event.inputs.reason || github.event_name }}"

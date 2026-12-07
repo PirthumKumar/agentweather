@@ -1,0 +1,22 @@
+name: backfill (manual, run once)
+on:
+  workflow_dispatch:
+    inputs:
+      days: { description: "Days of history", default: "730" }
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+      HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
+      OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
+      CITY_NAME: ${{ vars.CITY_NAME || 'Karachi' }}
+      CITY_LAT: ${{ vars.CITY_LAT || '24.8608' }}
+      CITY_LON: ${{ vars.CITY_LON || '67.0104' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - run: pip install -r requirements.txt
+      - run: python -m agentweather.pipelines.backfill --days ${{ github.event.inputs.days }}
