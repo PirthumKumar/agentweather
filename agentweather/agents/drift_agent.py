@@ -100,6 +100,15 @@ def trigger_training(reason: str, run_log: RunLog) -> str:
  
  
 def run(store, feats: pd.DataFrame, last_trigger_at, run_log: RunLog) -> dict:
+    # Stale live data is a data-quality problem, not a distribution shift: comparing a frozen
+    # 3-day-old window against the training reference reports drift on every variable and, with a
+    # short cooldown, dispatches a training run every hour. Skip the check instead of crying wolf.
+    if not feats.empty:
+        age_h = (pd.Timestamp(utcnow()) - pd.Timestamp(feats.index.max())) / pd.Timedelta(hours=1)
+        if age_h > C.DRIFT_MAX_AGE_HOURS:
+            return {"drift_results": [], "drift_action": "skipped_stale_data",
+                    "last_retrain_trigger_at": last_trigger_at,
+                    "message": f"Drift not evaluated: live features are {age_h:.0f} h old"}
     refs = store.read(C.FG_DRIFT_REF)
     results = data_drift(feats, refs) + model_drift(feats, store.read(C.FG_LEDGER), store.read(C.FG_MODEL_METRICS))
     drifted = [r for r in results if r["drifted"]]

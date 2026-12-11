@@ -17,40 +17,66 @@ log = logging.getLogger("feature_pipeline")
 HISTORY_HOURS = 24 * 8   # enough context for lag_24 / roll_24 and for filling targets of older rows
  
  
-def fetch_live_raw(now: pd.Timestamp) -> pd.DataFrame:
-    """One raw row for the current hour; sources that fail are simply left NaN."""
-    row: dict = {"ts": now}
-    row.update(openweather.fetch_current())
-    row.update(aqicn.fetch_current())
-    om = openmeteo.fetch_recent(past_days=1)
+def fetch_live_raw(now: pd.Timestamp, since: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Raw rows from `since` (default: the current hour) up to `now`; sources that fail are left NaN.
+
+    Open-Meteo is asked for several past days on EVERY run, so a skipped hour is repaired on the
+    next run instead of leaving a permanent hole (the hourly cron does not fire reliably).
+    `since` also lets the caller extend the window when the Feature Store already holds data.
+    """
+    since = now if since is None else min(since, now)
+    days = max(C.INGEST_LOOKBACK_DAYS, int((now - since) / pd.Timedelta(days=1)) + 1)
+    om = openmeteo.fetch_recent(past_days=days)
     if not om.empty:
-        cur = om[om.ts == now]
-        if not cur.empty:
-            row.update({k: v for k, v in cur.iloc[-1].to_dict().items() if k != "ts"})
-    return pd.DataFrame([row])
+        om = om[(om.ts >= since) & (om.ts <= now)]
+    if om.empty:
+        om = pd.DataFrame({"ts": [now]})
+    rows = om.copy()
+    # OpenWeather / AQICN only report the current hour, so they top up the newest row.
+    live = {"ts": now}
+    live.update(openweather.fetch_current())
+    live.update(aqicn.fetch_current())
+    newest = rows["ts"] == now
+    if newest.any():
+        for k, v in live.items():
+            if k != "ts" and v is not None:
+                rows.loc[newest, k] = v
+    else:
+        rows = pd.concat([rows, pd.DataFrame([live])], ignore_index=True)
+    return rows.sort_values("ts").reset_index(drop=True)
  
  
 def run(now: pd.Timestamp | None = None, raw_override: pd.DataFrame | None = None) -> pd.DataFrame:
     store = get_store()
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None).floor("h")
-    raw_new = conform_raw(raw_override if raw_override is not None else fetch_live_raw(now))   
-    n_src = int(raw_new.drop(columns="ts").notna().sum(axis=1).iloc[0])
-    log.info("Fetched %d raw values for %s", n_src, now)
-    if C.STORE_RAW:   # raw table = EDA / source cross-checks only; it must never stop the feature rows
-        try:
-            store.append(C.FG_RAW, raw_new, retries=1)
-        except Exception as exc:
-            log.error("Could not store raw observations (continuing with features): %s", str(exc)[:200])
- 
-    # history = what is already in the feature store base columns only + the new fused row
-    # Query only recent history to avoid timeouts on large tables (send WHERE ts >= to server, not read-then-filter)
+
+    # read the history FIRST: its newest timestamp tells us how big the hole since the last
+    # successful run is, so this run can fill every skipped hour instead of only the current one.
     cutoff = now - pd.Timedelta(hours=HISTORY_HOURS + 24)
+    hist = pd.DataFrame()
     try:
         hist = store.read(C.FG_FEATURES)  # TODO: add where-clause to filter server-side when hsfs API supports it
         hist = hist[hist["ts"] >= cutoff] if not hist.empty else hist
     except Exception as exc:
         log.warning("Could not read feature history (using local fallback): %s", str(exc)[:150])
         hist = pd.DataFrame()
+    since = now - pd.Timedelta(days=C.INGEST_LOOKBACK_DAYS)
+    if not hist.empty:
+        since = min(since, pd.Timestamp(hist["ts"].max()).floor("h"))
+
+    raw_new = conform_raw(raw_override if raw_override is not None else fetch_live_raw(now, since))
+    if raw_override is not None:
+        raw_new = raw_new[raw_new["ts"] <= now]
+    n_src = int(raw_new.drop(columns="ts").notna().sum(axis=1).max() or 0)
+    log.info("Fetched %d raw rows for %s -> %s (%d values in the newest row)",
+             len(raw_new), raw_new["ts"].min() if len(raw_new) else now, now, n_src)
+    if C.STORE_RAW:   # raw table = EDA / source cross-checks only; it must never stop the feature rows
+        try:
+            store.append(C.FG_RAW, raw_new, retries=1)
+        except Exception as exc:
+            log.error("Could not store raw observations (continuing with features): %s", str(exc)[:200])
+ 
+    # history = what is already in the feature store base columns only + the new fused rows
     new_base = fuse(raw_new)[["ts"] + BASE_COLS + ["n_sources"]]
     if hist.empty:
         base = new_base
@@ -58,15 +84,20 @@ def run(now: pd.Timestamp | None = None, raw_override: pd.DataFrame | None = Non
         hist = hist.sort_values("ts").tail(HISTORY_HOURS)
         base = pd.concat([hist[["ts"] + BASE_COLS], new_base], ignore_index=True)
         base = base.drop_duplicates("ts", keep="last")
-    if new_base[BASE_COLS].isna().all(axis=1).iloc[0]:
+    if new_base[BASE_COLS].isna().all(axis=1).iloc[-1]:
         log.error("ALL sources failed this hour - row will be imputed from history")
     table = build_feature_table(base)
-    # upsert the last 24+1 rows: the new row AND the older rows whose 24h-ahead target just became known
-    out = table.tail(C.HORIZON + 1).copy()
+    # Upsert every row this run created or refreshed: the gap-filled hours, the current row AND the
+    # older rows whose 24h-ahead target just became known. Writing only the last 25 rows leaves the
+    # skipped hours as permanent holes.
+    refreshed = pd.Timedelta(hours=C.HORIZON + 1)
+    n_new = len(new_base)
+    out = table.tail(max(n_new, 1) + C.HORIZON + 1).copy()
+    out = out[out["ts"] >= table["ts"].iloc[-n_new] - refreshed]
     out["n_sources"] = out["ts"].map(dict(zip(base.ts, base.get("n_sources", np.nan)))).fillna(0).astype("int64")
     try:
         store.append(C.FG_FEATURES, out)
-        log.info("Upserted %d feature rows (latest %s)", len(out), out.ts.max())
+        log.info("Upserted %d feature rows (%s -> %s)", len(out), out.ts.min(), out.ts.max())
     except Exception as exc:
         log.error("Could not store feature rows (pipeline still completed): %s", str(exc)[:200])
     return out

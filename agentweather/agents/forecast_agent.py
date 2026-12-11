@@ -2,7 +2,8 @@
 from __future__ import annotations
  
 import logging
- 
+import time
+
 import pandas as pd
  
 from .. import config as C
@@ -64,14 +65,23 @@ def ledger_rows(origin: pd.Timestamp, raw: dict, used: dict) -> list[dict]:
  
  
 def run(store, registry, run_log: RunLog) -> dict:
+    # Retry the read: the Feature Store read occasionally comes back short while its offline
+    # table is being rewritten, and forecasting from a stale origin silently freezes the ledger
+    # (every hourly run then re-issues "tomorrow" from the same old day). A fresh origin matters
+    # more than a little latency, so a run that still reads stale data fails loudly instead.
     df = load_recent_features(store)
+    for _ in range(2):
+        origin = df.index.max()
+        if (pd.Timestamp(utcnow()) - origin) <= pd.Timedelta(hours=3):
+            break
+        time.sleep(30)
+        df = load_recent_features(store)
     origin = df.index.max()
     age_h = (pd.Timestamp(utcnow()) - origin) / pd.Timedelta(hours=1)
     msg_extra = ""
     if age_h > 3:
         run_log.failure("forecast_agent", "data", "stale_features",
                         f"Newest features are {age_h:.1f} h old (origin {origin})", resolution="forecast from stale data")
-        msg_extra = f" (WARNING: features {age_h:.0f} h old)"
     raw, used = predict_dict(df, registry, origin, run_log)
     for r in ledger_rows(origin, raw, used):
         run_log.add(C.FG_LEDGER, **r)

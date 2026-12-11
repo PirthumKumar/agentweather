@@ -96,6 +96,13 @@ DRIFT_MIN_SAMPLES = _i("DRIFT_MIN_SAMPLES", 12)
 DRIFT_LIVE_HOURS = 168          # window of live features used for data drift
 DRIFT_ERROR_HOURS = 72          # window of matured forecasts used for model drift
 RETRAIN_COOLDOWN_HOURS = _i("RETRAIN_COOLDOWN_HOURS", 12)
+DRIFT_MAX_AGE_HOURS = _i("DRIFT_MAX_AGE_HOURS", 3)   # older live features = stale, never flagged as drift
+
+# ----------------------------------------------------------------------------- ingestion
+# How many days of hourly history Open-Meteo is asked for on EVERY hourly run. The hourly
+# cron skips runs (5-20 in practice), so the pipeline must back-fill every gap instead of
+# inserting a single row: one missed run otherwise leaves a permanent hole in the data.
+INGEST_LOOKBACK_DAYS = _i("INGEST_LOOKBACK_DAYS", 2)
  
 # ----------------------------------------------------------------------------- reports
 REPORT_HOUR_UTC = _i("REPORT_HOUR_UTC", 1)      # 01:00 UTC = 06:00 in Karachi
