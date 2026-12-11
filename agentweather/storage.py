@@ -162,7 +162,17 @@ class HopsworksStore:
         self.fs = self.project.get_feature_store()
         self._fgs: dict = {}
 
+    # Hopsworks rejects anything else with HTTP 400 "Not supported time travel format"
+    # (errorCode 270253). Checking here fails in a second instead of after a long fetch.
+    SUPPORTED_TIME_TRAVEL = ("HUDI", "DELTA", "ICEBERG")
+
     def _fg(self, name: str, create: bool = False):
+        if C.FG_TIME_TRAVEL not in self.SUPPORTED_TIME_TRAVEL:
+            raise ValueError(
+                f"FG_TIME_TRAVEL={C.FG_TIME_TRAVEL!r} is not supported by this Hopsworks project. "
+                f"Set it to one of {', '.join(self.SUPPORTED_TIME_TRAVEL)} (use HUDI unless you have "
+                "a reason not to)."
+            )
         if name in self._fgs:
             return self._fgs[name]
         pk, et, desc = TABLES[name]
