@@ -2,7 +2,7 @@ name: hourly-ingestion-and-agents
  
 on:
   schedule:
-    - cron: "17 * * * *"        # every hour at minute 07 (UTC)
+    - cron: "17 * * * *"        # every hour at minute 17 (UTC)
   workflow_dispatch: {}
  
 concurrency:
@@ -10,8 +10,7 @@ concurrency:
   cancel-in-progress: false
  
 env:
-  HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
-  HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
+  MONGODB_URI: ${{ secrets.MONGODB_URI }}
   OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
   AQICN_TOKEN: ${{ secrets.AQICN_TOKEN }}
   GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
