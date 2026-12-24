@@ -183,7 +183,10 @@ class HopsworksStore:
             return self._fgs[name]
         pk, et, desc = TABLES[name]
         if create:
-            fg = self.fs.get_or_create_feature_group(
+            # Offline-only DELTA tables with stream=False are written directly from Python
+            # (delta-rs): no Spark job, so no compute spent per insert.
+            direct = {"stream": False} if C.FG_TIME_TRAVEL == "DELTA" else {}
+            fg = self.fs.get_or_create_feature_group(**direct,
                 name=name, version=C.FG_VERSION, primary_key=pk, event_time=et,
                 description=desc,
                 time_travel_format=C.FG_TIME_TRAVEL,
@@ -247,7 +250,7 @@ class HopsworksStore:
             except Exception as exc:
                 log.warning("Could not align dtypes for %s: %s", name, exc)
 
-        if name in DEFERRED:
+        if name in DEFERRED and C.FG_TIME_TRAVEL != "DELTA":
             fg.insert(df, write_options={"start_offline_materialization": False, "kafka_timeout": 300})
             log.info("Queued %d rows for %s (materialized daily)", len(df), name)
             return
@@ -290,6 +293,8 @@ class HopsworksStore:
 
     def materialize(self, names=DEFERRED) -> None:
         """Run the postponed materialization jobs (called once a day)."""
+        if C.FG_TIME_TRAVEL == "DELTA":      # direct writes: there are no jobs to run
+            return
         for name in names:
             fg = self._fg(name)
             if fg is None:
