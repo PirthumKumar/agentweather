@@ -1,4 +1,4 @@
-"""Model registry with the same interface for Hopsworks and a local folder.
+"""Model registry with the same interface for MongoDB, Hopsworks and a local folder.
  
 A *registered model* = one 24h-ahead target (e.g. ``aw_aqi``). Each version is the
 champion at the time it was promoted, together with its validation metrics.
@@ -7,6 +7,7 @@ on the current validation window (see training/train.py).
 """
 from __future__ import annotations
  
+import io
 import json
 import logging
 import shutil
@@ -61,6 +62,47 @@ class LocalRegistry:
         return v
  
  
+class MongoRegistry:
+    """Model files in GridFS, one document per version in the `model_registry` collection."""
+
+    name = "mongodb"
+    KEEP_VERSIONS = 3      # free tier has 512 MB: older champions are removed
+
+    def __init__(self, db, fs=None) -> None:
+        if fs is None:
+            from gridfs import GridFS
+            fs = GridFS(db, collection="models")
+        self.fs, self.meta = fs, db["model_registry"]
+
+    def _versions(self, metric: str) -> list:
+        return sorted(self.meta.find({"name": reg_name(metric)}), key=lambda d: d["version"])
+
+    def latest_version(self, metric: str) -> Optional[int]:
+        docs = self._versions(metric)
+        return docs[-1]["version"] if docs else None
+
+    def get_champion(self, metric: str):
+        docs = self._versions(metric)
+        if not docs:
+            return None, None
+        d = docs[-1]
+        info = json.loads(d["info"])
+        info["version"] = d["version"]
+        return joblib.load(io.BytesIO(self.fs.get(d["file_id"]).read())), info
+
+    def register(self, metric: str, model, info: dict) -> int:
+        buf = io.BytesIO()
+        joblib.dump(model, buf, compress=3)
+        v = (self.latest_version(metric) or 0) + 1
+        file_id = self.fs.put(buf.getvalue(), filename=f"{reg_name(metric)}_v{v}.joblib")
+        self.meta.insert_one({"name": reg_name(metric), "version": v, "file_id": file_id,
+                              "info": json.dumps(info, default=str), "size_bytes": buf.getbuffer().nbytes})
+        for old in self._versions(metric)[:-self.KEEP_VERSIONS]:
+            self.fs.delete(old["file_id"])
+            self.meta.delete_one({"_id": old["_id"]})
+        return v
+
+
 class HopsworksRegistry:
     name = "hopsworks"
  
@@ -103,9 +145,11 @@ class HopsworksRegistry:
  
  
 def get_registry():
-    from .storage import HopsworksStore, get_store
+    from .storage import HopsworksStore, MongoStore, get_store
  
     store = get_store()
+    if isinstance(store, MongoStore):
+        return MongoRegistry(store.db)
     if isinstance(store, HopsworksStore):
         return HopsworksRegistry(store.project)
     return LocalRegistry()
