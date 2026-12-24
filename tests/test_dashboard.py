@@ -33,4 +33,6 @@ def test_dashboard_with_all_tables(backfilled):
     run_training(get_store(), get_registry(), metrics=["temp"])
     agent_run.run()
     at = _open()
-    assert "Hour by hour" in [s.value for s in at.subheader]
+    for page in at.sidebar.radio[0].options:                  # open every page of the menu
+        at.sidebar.radio[0].set_value(page).run()
+        assert not at.exception, (page, [e.value for e in at.exception])
