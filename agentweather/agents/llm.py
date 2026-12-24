@@ -70,6 +70,8 @@ class LLMClient:
             for attempt in range(1, self.retries + 1):
                 body = {"model": model, "temperature": temperature, "max_tokens": max_tokens,
                         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+                if model.startswith("openai/gpt-oss"):   # reasoning models: keep thinking short, leave room to answer
+                    body.update(reasoning_effort="low", max_tokens=max_tokens + 1000)
                 if json_mode:
                     body["response_format"] = {"type": "json_object"}
                 t0 = time.time()
