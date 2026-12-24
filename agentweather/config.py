@@ -34,8 +34,9 @@ AQICN_TOKEN = os.getenv("AQICN_TOKEN", "")
 AQICN_STATION = os.getenv("AQICN_STATION", "")   # e.g. "@11790" (Karachi US Consulate); empty = nearest to lat/lon
 AQICN_MAX_KM = _f("AQICN_MAX_KM", 50)            # ignore a station farther than this from the city
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL = os.getenv("GROQ_MODEL") or "llama-3.1-8b-instant"   # models get retired: llm.py auto-discovers a working one
-GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL") or "llama-3.3-70b-versatile"
+# Groq retired the llama-3.1-8b / 3.3-70b models on 16 Aug 2026 (llm.py also auto-discovers a working model)
+GROQ_MODEL = os.getenv("GROQ_MODEL") or "openai/gpt-oss-20b"
+GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL") or "openai/gpt-oss-120b"
 MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
 MONGODB_DB = os.getenv("MONGODB_DB") or "agentweather"
 HOPSWORKS_API_KEY = os.getenv("HOPSWORKS_API_KEY", "")
