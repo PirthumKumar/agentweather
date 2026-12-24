@@ -26,25 +26,29 @@ from agentweather.storage import get_store
 
 st.set_page_config(page_title=f"AgentWeather - {C.CITY_NAME}", page_icon="⛅", layout="wide")
 st.markdown("""<style>
-.card{border-radius:14px;padding:14px 16px;color:#fff;margin-bottom:10px;min-height:128px}
-.card .t{font-size:.9rem;opacity:.9}.card .v{font-size:1.8rem;font-weight:700;line-height:1.3}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px;margin-bottom:18px}
+.card{border-radius:16px;padding:14px 16px;color:#fff;box-shadow:0 2px 8px rgba(0,0,0,.12)}
+.card .t{font-size:.9rem;opacity:.92}.card .v{font-size:1.7rem;font-weight:700;line-height:1.35;white-space:nowrap}
 .card .s{font-size:.82rem;opacity:.95}
 .news{border-left:5px solid #2b6cb0;padding:6px 18px;background:rgba(43,108,176,.08);border-radius:6px}
 </style>""", unsafe_allow_html=True)
 
 BLUE = "#2b6cb0"
 LEVEL_ICON = {"advisory": "🟡", "warning": "🟠", "danger": "🔴"}
+# AQI level -> (colour, dot, advice)
 AQI_STYLE = {
-    "Good": ("#2f855a", "Air is clean. Enjoy outdoor activities."),
-    "Moderate": ("#b7791f", "Air is acceptable. Very sensitive people should take care."),
-    "Unhealthy for sensitive groups": ("#c05621", "Children, older people and people with breathing problems should reduce outdoor activity."),
-    "Unhealthy": ("#c53030", "Everyone should reduce long outdoor activity. A mask helps."),
-    "Very unhealthy": ("#6b46c1", "Avoid outdoor activity."),
-    "Hazardous": ("#742a2a", "Stay indoors with windows closed."),
+    "Good": ("#2f855a", "🟢", "Air is clean. Enjoy outdoor activities."),
+    "Moderate": ("#975a16", "🟡", "Air is acceptable. Very sensitive people should take care."),
+    "Unhealthy for sensitive groups": ("#c05621", "🟠", "Children, older people and people with breathing problems should reduce outdoor activity."),
+    "Unhealthy": ("#c53030", "🔴", "Everyone should reduce long outdoor activity. A mask helps."),
+    "Very unhealthy": ("#6b46c1", "🟣", "Avoid outdoor activity."),
+    "Hazardous": ("#742a2a", "🟤", "Stay indoors with windows closed."),
 }
 # column -> (name, unit, decimals)
 PANELS = {"aqi": ("Air quality (AQI)", "", 0), "temp": ("Temperature", "°C", 1), "precip_mm": ("Rain amount", "mm/h", 1),
           "humidity": ("Humidity", "%", 0), "uv": ("UV index", "", 1), "wind_speed": ("Wind speed", "m/s", 1)}
+PAGES = ["🏠 Home", "🕒 Next 24 hours", "📰 Weather report", "🚨 Alerts and agents",
+         "📊 Past data", "🔍 Why this forecast", "🩺 System health"]
 
 
 @st.cache_resource
@@ -61,9 +65,17 @@ def local(ts):
     return pd.Timestamp(ts) + pd.Timedelta(hours=C.LOCAL_UTC_OFFSET_HOURS)
 
 
-def card(col, title, value, note="", color=BLUE):
-    col.markdown(f'<div class="card" style="background:{color}"><div class="t">{title}</div>'
-                 f'<div class="v">{value}</div><div class="s">{note or "&nbsp;"}</div></div>', unsafe_allow_html=True)
+def when(ts):
+    return f"{local(ts):%a %d %b, %H:%M}"
+
+
+def card(title, value, note="", color=BLUE):
+    return (f'<div class="card" style="background:{color}"><div class="t">{title}</div>'
+            f'<div class="v">{value}</div><div class="s">{note or "&nbsp;"}</div></div>')
+
+
+def show_cards(cards):
+    st.markdown(f'<div class="grid">{"".join(cards)}</div>', unsafe_allow_html=True)
 
 
 def uv_word(v):
@@ -85,6 +97,8 @@ feats, ledger = table(C.FG_FEATURES), table(C.FG_LEDGER)
 with st.sidebar:
     st.title("⛅ AgentWeather")
     st.write(f"Weather and air-quality forecast for **{C.CITY_NAME}**")
+    page = st.radio("Menu", PAGES)
+    st.divider()
     if st.button("🔄 Refresh data"):
         st.cache_data.clear()
         st.rerun()
@@ -98,87 +112,99 @@ if feats.empty:
         st.warning(f"Connected to MongoDB, but database '{C.MONGODB_DB}' has no data. Check MONGODB_DB in Secrets, then press Refresh data.")
     st.stop()
 feats = feats.sort_values("ts").set_index("ts")
-now, last = feats.index.max(), feats.sort_index().iloc[-1]
+now, last = feats.index.max(), feats.iloc[-1]
 
-st.title(f"⛅ {C.CITY_NAME} weather and air quality")
-age_h = (pd.Timestamp.now(tz="UTC").tz_localize(None) - now) / pd.Timedelta(hours=1)
-st.caption(f"Latest data: **{local(now):%A %d %b, %H:%M}**")
-if age_h > 3:
-    st.warning(f"⚠️ The data is **{age_h:.0f} hours old**. The hourly update has not run, so this forecast may be out of date.")
+# next 24 hours: newest forecast for each hour
+fut = pd.DataFrame()
+if not ledger.empty:
+    led = ledger.sort_values("issued_at").drop_duplicates(["metric_name", "target_ts"], keep="last")
+    fut = led[(led.target_ts > now) & (led.target_ts <= now + pd.Timedelta(hours=24))]
+    fut = fut.pivot(index="target_ts", columns="metric_name", values="forecast_value").sort_index()
+    for col in ("aqi", "precip_mm", "rain", "uv", "wind_speed", "humidity"):
+        if col in fut:
+            fut[col] = fut[col].clip(lower=0)
+    if "rain" in fut:
+        fut["rain"] = fut["rain"].clip(upper=1)
+ready = not fut.empty and set(PANELS) <= set(fut.columns)
 
-tab_fc, tab_agents, tab_eda, tab_xai, tab_mon = st.tabs(
-    ["🌤 Forecast", "🚨 Alerts and agents", "📊 Past data", "🔍 Why this forecast", "🩺 System health"])
-
-# ================================================================== FORECAST
-with tab_fc:
-    fut = pd.DataFrame()
-    if not ledger.empty:
-        led = ledger.sort_values("issued_at").drop_duplicates(["metric_name", "target_ts"], keep="last")
-        fut = led[(led.target_ts > now) & (led.target_ts <= now + pd.Timedelta(hours=24))]
-        fut = fut.pivot(index="target_ts", columns="metric_name", values="forecast_value").sort_index()
-        for col in ("aqi", "precip_mm", "rain", "uv", "wind_speed", "humidity"):
-            if col in fut:
-                fut[col] = fut[col].clip(lower=0)
-        if "rain" in fut:
-            fut["rain"] = fut["rain"].clip(upper=1)
-
-    st.subheader("Now")
-    c = st.columns(6)
-    cat = rules.aqi_category(last.aqi)
-    card(c[0], "Air quality (AQI)", f"{last.aqi:.0f}", cat, AQI_STYLE[cat][0])
-    card(c[1], "Temperature", f"{last.temp:.1f} °C", f"Feels like {rules.heat_index_c(last.temp, last.humidity):.0f} °C")
-    card(c[2], "Rain", f"{last.precip_mm:.1f} mm/h", "No rain" if last.precip_mm < 0.1 else "Raining")
-    card(c[3], "Humidity", f"{last.humidity:.0f} %")
-    card(c[4], "UV index", f"{last.uv:.1f}", uv_word(last.uv))
-    card(c[5], "Wind", f"{last.wind_speed:.1f} m/s", f"From {rules.compass(last.wind_dir)}")
-
-    st.subheader("Next 24 hours")
-    if fut.empty or not set(PANELS) <= set(fut.columns):
-        st.info("No forecast for the next 24 hours yet. It appears after the next hourly run.")
+st.title(f"{page}")
+st.caption(f"{C.CITY_NAME} · latest data: **{when(now)}**")
+if (pd.Timestamp.now(tz="UTC").tz_localize(None) - now) / pd.Timedelta(hours=1) > 3:
+    st.warning("⚠️ The data is more than 3 hours old. The hourly update has not run, so this forecast may be out of date.")
+if page in PAGES[:2]:
+    if ready:
+        st.markdown(f"**Forecast from {when(fut.index[0])} to {when(fut.index[-1])}**")
     else:
-        peak_t = fut.aqi.idxmax()
+        st.info("No forecast for the next 24 hours yet. It appears after the next hourly run.")
+
+# ================================================================== HOME
+if page == PAGES[0]:
+    st.subheader("Right now")
+    cat = rules.aqi_category(last.aqi)
+    show_cards([
+        card("Air quality (AQI)", f"{last.aqi:.0f}", cat, AQI_STYLE[cat][0]),
+        card("Temperature", f"{last.temp:.1f} °C", f"Feels like {rules.heat_index_c(last.temp, last.humidity):.0f} °C"),
+        card("Rain", f"{last.precip_mm:.1f} mm/h", "No rain" if last.precip_mm < 0.1 else "Raining"),
+        card("Humidity", f"{last.humidity:.0f} %"),
+        card("UV index", f"{last.uv:.1f}", uv_word(last.uv)),
+        card("Wind", f"{last.wind_speed:.1f} m/s", f"From {rules.compass(last.wind_dir)}"),
+    ])
+    if ready:
+        st.subheader("The next 24 hours in short")
         peak_cat = rules.aqi_category(fut.aqi.max())
-        st.info(f"**Advice:** {AQI_STYLE[peak_cat][1]}  \nHighest AQI expected around **{local(peak_t):%H:%M}** ({local(peak_t):%a}).")
-        c = st.columns(6)
-        card(c[0], "Highest AQI", f"{fut.aqi.max():.0f}", peak_cat, AQI_STYLE[peak_cat][0])
-        card(c[1], "Temperature", f"{fut.temp.min():.0f} to {fut.temp.max():.0f} °C", "Lowest to highest")
+        st.info(f"{AQI_STYLE[peak_cat][1]} **Advice:** {AQI_STYLE[peak_cat][2]}")
         chance = f"{fut.rain.max() * 100:.0f} %" if "rain" in fut else "-"
-        card(c[2], "Chance of rain", chance, f"Up to {fut.precip_mm.max():.1f} mm/h")
-        card(c[3], "Humidity", f"{fut.humidity.min():.0f} to {fut.humidity.max():.0f} %", "Lowest to highest")
-        card(c[4], "Highest UV", f"{fut.uv.max():.1f}", uv_word(fut.uv.max()))
-        direction = ""
-        if {"wind_dir_sin", "wind_dir_cos"} <= set(fut.columns):
-            direction = f"Mostly from {wind_from(fut.wind_dir_sin.mean(), fut.wind_dir_cos.mean())}"
-        card(c[5], "Strongest wind", f"{fut.wind_speed.max():.1f} m/s", direction)
-        if len(fut) < 20:
-            st.caption(f"Only {len(fut)} of 24 hours are available so far.")
+        show_cards([
+            card("Highest AQI", f"{fut.aqi.max():.0f}", when(fut.aqi.idxmax()), AQI_STYLE[peak_cat][0]),
+            card("Warmest", f"{fut.temp.max():.0f} °C", when(fut.temp.idxmax())),
+            card("Coolest", f"{fut.temp.min():.0f} °C", when(fut.temp.idxmin())),
+            card("Chance of rain", chance, f"Up to {fut.precip_mm.max():.1f} mm/h"),
+            card("Highest UV", f"{fut.uv.max():.1f}", uv_word(fut.uv.max())),
+            card("Strongest wind", f"{fut.wind_speed.max():.1f} m/s", when(fut.wind_speed.idxmax())),
+        ])
+        st.subheader("Every 3 hours")
+        steps = []
+        for t, row in fut.iloc[::3].iterrows():
+            level = rules.aqi_category(row.aqi)
+            rain = f" · rain {row.rain * 100:.0f}%" if "rain" in fut else ""
+            steps.append(card(when(t), f"{row.temp:.0f} °C", f"AQI {row.aqi:.0f}{rain}", AQI_STYLE[level][0]))
+        show_cards(steps)
+        st.caption("Card colour shows the air quality: green is good, orange and red are unhealthy.")
 
-        st.subheader("Hour by hour")
-        st.caption("Grey line = what already happened. Blue line = forecast.")
-        hist = feats.tail(24)
-        grid = st.columns(2)
-        for i, (m, (name, unit, _)) in enumerate(PANELS.items()):
-            fig = go.Figure()
-            fig.add_scatter(x=hist.index.map(local), y=hist[m], name="Past", line=dict(color="#a0aec0"))
-            fig.add_scatter(x=fut.index.map(local), y=fut[m], name="Forecast", line=dict(color=BLUE, width=3))
-            grid[i % 2].plotly_chart(chart(fig, 280, title=f"{name} ({unit})" if unit else name,
-                                           hovermode="x unified", legend=dict(orientation="h", y=-0.2)), width="stretch")
+# ================================================================== NEXT 24 HOURS
+if page == PAGES[1] and ready:
+    pick = st.radio("Show chart for", list(PANELS), format_func=lambda k: PANELS[k][0], horizontal=True)
+    name, unit, dec = PANELS[pick]
+    hist = feats.tail(24)
+    fig = go.Figure()
+    fig.add_scatter(x=hist.index.map(local), y=hist[pick], name="Already happened", line=dict(color="#a0aec0"))
+    fig.add_scatter(x=fut.index.map(local), y=fut[pick], name="Forecast", mode="lines+markers", line=dict(color=BLUE, width=3))
+    fig.update_xaxes(tickformat="%H:%M<br>%d %b", nticks=9)
+    if pick == "precip_mm":
+        fig.update_yaxes(range=[0, max(1.0, float(fut[pick].max()) * 1.2)])
+    st.plotly_chart(chart(fig, 420, title=f"{name} ({unit})" if unit else name, hovermode="x unified",
+                          legend=dict(orientation="h", y=-0.25)), width="stretch")
 
-        with st.expander("See the forecast as a table"):
-            out = pd.DataFrame({"Time": [f"{local(t):%a %H:%M}" for t in fut.index]})
-            for m, (name, unit, dec) in PANELS.items():
-                out[f"{name} ({unit})" if unit else name] = fut[m].round(dec).values
-            if "rain" in fut:
-                out["Chance of rain (%)"] = (fut.rain * 100).round(0).values
-            if {"wind_dir_sin", "wind_dir_cos"} <= set(fut.columns):
-                out["Wind from"] = [wind_from(s, k) for s, k in zip(fut.wind_dir_sin, fut.wind_dir_cos)]
-            st.dataframe(out, width="stretch", hide_index=True)
-
+    st.subheader("Hour by hour")
+    out = pd.DataFrame({"Date": [f"{local(t):%a %d %b}" for t in fut.index],
+                        "Time": [f"{local(t):%H:%M}" for t in fut.index],
+                        "Air quality": [f"{AQI_STYLE[rules.aqi_category(v)][1]} {v:.0f}" for v in fut.aqi]})
+    out["Temperature (°C)"] = fut.temp.round(1).values
+    if "rain" in fut:
+        out["Chance of rain (%)"] = (fut.rain * 100).round(0).values
+    out["Rain (mm/h)"] = fut.precip_mm.round(1).values
+    out["Humidity (%)"] = fut.humidity.round(0).values
+    out["UV"] = fut.uv.round(1).values
+    out["Wind (m/s)"] = fut.wind_speed.round(1).values
+    if {"wind_dir_sin", "wind_dir_cos"} <= set(fut.columns):
+        out["Wind from"] = [wind_from(s, k) for s, k in zip(fut.wind_dir_sin, fut.wind_dir_cos)]
+    st.dataframe(out, width="stretch", hide_index=True, height=880)
     with st.expander("What do the AQI colours mean?"):
-        for (name, (color, advice)), rng in zip(AQI_STYLE.items(), ["0-50", "51-100", "101-150", "151-200", "201-300", "Above 300"]):
-            st.markdown(f'<span style="color:{color}">⬤</span> **{rng} {name}:** {advice}', unsafe_allow_html=True)
+        for (level, (_, dot, advice)), rng in zip(AQI_STYLE.items(), ["0-50", "51-100", "101-150", "151-200", "201-300", "Above 300"]):
+            st.markdown(f"{dot} **{rng} {level}:** {advice}")
 
-    st.subheader("📰 Weather report")
+# ================================================================== REPORT
+if page == PAGES[2]:
     reports = table(C.FG_REPORTS)
     if reports.empty:
         st.info("No report yet.")
@@ -188,10 +214,10 @@ with tab_fc:
         body = f"<p>{text[1].strip()}</p>".replace("\n\n", "</p><p>") if len(text) > 1 else ""
         st.markdown(f'<div class="news"><h3>{text[0]}</h3>{body}</div>', unsafe_allow_html=True)
         writer = f"AI model ({r.llm_model})" if r.text_source == "llm" else "a fixed template (the AI model was not available)"
-        st.caption(f"Written on {local(r.generated_at):%d %b at %H:%M} by {writer}.")
+        st.caption(f"Written on {when(r.generated_at)} by {writer}.")
 
 # ================================================================== AGENTS
-with tab_agents:
+if page == PAGES[3]:
     st.caption("Software agents check the forecast, warn about risks and write the report.")
     alerts, state = table(C.FG_ALERTS), table(C.FG_AGENT_STATE)
     st.subheader("Latest alerts")
@@ -243,7 +269,7 @@ with tab_agents:
                      width="stretch", hide_index=True)
 
 # ================================================================== PAST DATA
-with tab_eda:
+if page == PAGES[4]:
     st.caption("Explore the history that the models learn from.")
     names = {m: f"{n} ({u})" if u else n for m, (n, u, _) in PANELS.items()}
     m = st.selectbox("Choose what to see", list(names), format_func=names.get)
@@ -270,7 +296,7 @@ with tab_eda:
         st.dataframe(feats[core + ["wind_dir"]].describe().T.round(2), width="stretch")
 
 # ================================================================== EXPLAINABILITY
-with tab_xai:
+if page == PAGES[5]:
     st.caption("Which information the model used most to make its forecast (SHAP and LIME).")
     ex = table(C.FG_EXPLAIN)
     if ex.empty:
@@ -290,7 +316,7 @@ with tab_xai:
         st.caption("Longer bar = stronger effect. These explanations are made with the Random Forest model of each forecast.")
 
 # ================================================================== SYSTEM HEALTH
-with tab_mon:
+if page == PAGES[6]:
     mm, dl = table(C.FG_MODEL_METRICS), table(C.FG_DRIFT)
     st.subheader("How good are the models?")
     if mm.empty:
