@@ -36,6 +36,8 @@ AQICN_MAX_KM = _f("AQICN_MAX_KM", 50)            # ignore a station farther than
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL") or "llama-3.1-8b-instant"   # models get retired: llm.py auto-discovers a working one
 GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL") or "llama-3.3-70b-versatile"
+MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
+MONGODB_DB = os.getenv("MONGODB_DB") or "agentweather"
 HOPSWORKS_API_KEY = os.getenv("HOPSWORKS_API_KEY", "")
 HOPSWORKS_PROJECT = os.getenv("HOPSWORKS_PROJECT", "")
 HOPSWORKS_HOST = os.getenv("HOPSWORKS_HOST", "")   # only if your project is NOT on the default cloud host
@@ -45,7 +47,7 @@ GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY", "")  # "user/repo" (set autom
 TRAIN_WORKFLOW_FILE = os.getenv("TRAIN_WORKFLOW_FILE", "training.yml")
  
 # ----------------------------------------------------------------------------- storage
-# "auto": use Hopsworks if HOPSWORKS_API_KEY is set, otherwise a local folder (data/local_store).
+# "auto": MongoDB Atlas if MONGODB_URI is set, else Hopsworks if HOPSWORKS_API_KEY is set, else a local folder.
 STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "auto")
 LOCAL_STORE = Path(os.getenv("LOCAL_STORE", ROOT / "data" / "local_store"))
 LOCAL_REGISTRY = Path(os.getenv("LOCAL_REGISTRY", ROOT / "data" / "local_registry"))
