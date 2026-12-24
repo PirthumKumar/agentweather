@@ -120,6 +120,11 @@ def align_dtypes(df: pd.DataFrame, schema: dict, keep: set[str] | None = None) -
             df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
     return df
 
+# Log tables: send rows now, run their Spark materialization job once a day (training pipeline)
+# instead of on every hourly run. Each job costs Hopsworks compute.
+DEFERRED = (C.FG_RAW, C.FG_LLM_CALLS, C.FG_FAILURES, C.FG_DRIFT)
+
+
 class LocalStore:
     name = "local"
 
@@ -161,6 +166,7 @@ class HopsworksStore:
         self.project = hopsworks.login(**kwargs)
         self.fs = self.project.get_feature_store()
         self._fgs: dict = {}
+        self._broken = ""   # set after a failed job, so one run cannot start dozens of failing jobs
 
     # Hopsworks rejects anything else with HTTP 400 "Not supported time travel format"
     # (errorCode 270253). Checking here fails in a second instead of after a long fetch.
@@ -182,7 +188,14 @@ class HopsworksStore:
                 description=desc,
                 time_travel_format=C.FG_TIME_TRAVEL,
                 online_enabled=False,
+                statistics_config=False,
             )
+            try:   # existing tables keep statistics on (an extra job per insert) unless switched off
+                if fg.id and fg.statistics_config and fg.statistics_config.enabled:
+                    fg.statistics_config = False
+                    fg.update_statistics_config()
+            except Exception as exc:
+                log.warning("Could not disable statistics for %s: %s", name, exc)
         else:
             try:
                 fg = self.fs.get_feature_group(name, version=C.FG_VERSION)
@@ -204,14 +217,18 @@ class HopsworksStore:
                 last = exc
                 log.warning("Reading %s failed (attempt %s/4): %s", name, attempt, str(exc)[:150])
                 time.sleep(15 * attempt)
-        # The Feature Query Service (Arrow Flight / gRPC 5005) is flaky on cold starts / behind
-        # firewalls. Degrade gracefully to empty history so the live run can still write the new row.
+        # Never treat a failed read of the feature table as "no history": the pipeline would then
+        # overwrite good rows with rows whose lags and targets are empty.
+        if name == C.FG_FEATURES:
+            raise RuntimeError(f"Could not read '{name}' from Hopsworks: {last}")
         log.error("Could not read '%s' from Hopsworks after 4 attempts (%s) - proceeding with empty history", name, last)
         return pd.DataFrame()
 
-    def append(self, name: str, df: pd.DataFrame, retries: int = 5) -> None:
+    def append(self, name: str, df: pd.DataFrame, retries: int = 2) -> None:
         if df is None or df.empty:
             return
+        if self._broken:
+            raise RuntimeError(f"Skipped write to {name}: an earlier Hopsworks job failed ({self._broken})")
         fg = self._fg(name, create=True)
         df = clean_dtypes(normalise_times(df))
         # Build schema map from the existing Feature Group and align before insert
@@ -230,6 +247,11 @@ class HopsworksStore:
             except Exception as exc:
                 log.warning("Could not align dtypes for %s: %s", name, exc)
 
+        if name in DEFERRED:
+            fg.insert(df, write_options={"start_offline_materialization": False, "kafka_timeout": 300})
+            log.info("Queued %d rows for %s (materialized daily)", len(df), name)
+            return
+
         last_exc = None
         for attempt in range(1, retries + 1):
             try:
@@ -242,6 +264,10 @@ class HopsworksStore:
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc)[:200]
+                if type(exc).__name__ == "JobExecutionException":
+                    # A failed job (e.g. compute quota used up) is not fixed by starting more jobs.
+                    self._broken = msg
+                    raise
                 # Schema incompatibility won't fix itself; materialization glitches might
                 if "not compatible" in msg or attempt == retries:
                     log.error(
@@ -256,9 +282,23 @@ class HopsworksStore:
                 log.warning("Insert into %s failed (attempt %s/%s): %s - retrying in %d s",
                             name, attempt, retries, msg, delay)
                 time.sleep(delay)
+        if len(df) <= 5000:     # small writes gain nothing from being split into blocks
+            raise last_exc
         # The serverless materialization job cannot handle very large single inserts; fall
         # back to large blocks so the write still completes (same keys -> idempotent upsert).
         self._insert_in_blocks(fg, name, df)
+
+    def materialize(self, names=DEFERRED) -> None:
+        """Run the postponed materialization jobs (called once a day)."""
+        for name in names:
+            fg = self._fg(name)
+            if fg is None:
+                continue
+            try:
+                fg.materialization_job.run(await_termination=True)
+            except Exception as exc:
+                log.error("Materialization of %s failed: %s", name, str(exc)[:200])
+                return
 
     FALLBACK_BLOCK_DAYS = 90
 
