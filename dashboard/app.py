@@ -8,7 +8,7 @@ import streamlit as st
  
 # --- Streamlit Cloud secrets -> environment variables (must happen BEFORE importing the package)
 try:
-    for _k in ("HOPSWORKS_API_KEY", "HOPSWORKS_PROJECT", "CITY_NAME", "CITY_LAT", "CITY_LON",
+    for _k in ("MONGODB_URI", "MONGODB_DB", "HOPSWORKS_API_KEY", "HOPSWORKS_PROJECT", "CITY_NAME", "CITY_LAT", "CITY_LON",
                "LOCAL_UTC_OFFSET_HOURS", "FG_VERSION", "HOPSWORKS_HOST"):
         if _k in st.secrets:
             os.environ[_k] = str(st.secrets[_k])
@@ -65,7 +65,7 @@ with st.sidebar:
         st.rerun()
     if not feats.empty:
         st.caption(f"Latest observation: {local(feats.ts.max()):%d %b %H:%M} local")
-    st.caption("Stack: Hopsworks · LangGraph · GitHub Actions · Streamlit")
+    st.caption("Stack: MongoDB Atlas · LangGraph · GitHub Actions · Streamlit")
  
 if feats.empty:
     st.warning("The feature store is empty. Run the backfill first (see README).")
