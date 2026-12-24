@@ -3,254 +3,319 @@ import json
 import os
 import sys
 from pathlib import Path
- 
+
 import streamlit as st
- 
+
 # --- Streamlit Cloud secrets -> environment variables (must happen BEFORE importing the package)
 try:
-    for _k in ("MONGODB_URI", "MONGODB_DB", "HOPSWORKS_API_KEY", "HOPSWORKS_PROJECT", "CITY_NAME", "CITY_LAT", "CITY_LON",
-               "LOCAL_UTC_OFFSET_HOURS", "FG_VERSION", "HOPSWORKS_HOST"):
+    for _k in ("MONGODB_URI", "MONGODB_DB", "CITY_NAME", "CITY_LAT", "CITY_LON", "LOCAL_UTC_OFFSET_HOURS"):
         if _k in st.secrets:
             os.environ[_k] = str(st.secrets[_k])
 except Exception:
     pass
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
- 
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
- 
+
 from agentweather import config as C
 from agentweather.agents import rules
 from agentweather.storage import get_store
- 
+
 st.set_page_config(page_title=f"AgentWeather - {C.CITY_NAME}", page_icon="⛅", layout="wide")
 st.markdown("""<style>
-.card{border-radius:14px;padding:14px 16px;background:linear-gradient(135deg,#1e3a5f,#2b6cb0);color:#fff;margin-bottom:8px}
-.card h4{margin:0;font-size:0.85rem;opacity:.85;font-weight:500}.card .v{font-size:1.9rem;font-weight:700;line-height:1.2}
-.card .s{font-size:0.8rem;opacity:.9}
+.card{border-radius:14px;padding:14px 16px;color:#fff;margin-bottom:10px;min-height:128px}
+.card .t{font-size:.9rem;opacity:.9}.card .v{font-size:1.8rem;font-weight:700;line-height:1.3}
+.card .s{font-size:.82rem;opacity:.95}
 .news{border-left:5px solid #2b6cb0;padding:6px 18px;background:rgba(43,108,176,.08);border-radius:6px}
-.badge{padding:2px 8px;border-radius:10px;font-size:.75rem;color:#fff}
-.b-advisory{background:#d69e2e}.b-warning{background:#dd6b20}.b-danger{background:#c53030}
 </style>""", unsafe_allow_html=True)
- 
+
+BLUE = "#2b6cb0"
 LEVEL_ICON = {"advisory": "🟡", "warning": "🟠", "danger": "🔴"}
- 
- 
+AQI_STYLE = {
+    "Good": ("#2f855a", "Air is clean. Enjoy outdoor activities."),
+    "Moderate": ("#b7791f", "Air is acceptable. Very sensitive people should take care."),
+    "Unhealthy for sensitive groups": ("#c05621", "Children, older people and people with breathing problems should reduce outdoor activity."),
+    "Unhealthy": ("#c53030", "Everyone should reduce long outdoor activity. A mask helps."),
+    "Very unhealthy": ("#6b46c1", "Avoid outdoor activity."),
+    "Hazardous": ("#742a2a", "Stay indoors with windows closed."),
+}
+# column -> (name, unit, decimals)
+PANELS = {"aqi": ("Air quality (AQI)", "", 0), "temp": ("Temperature", "°C", 1), "precip_mm": ("Rain amount", "mm/h", 1),
+          "humidity": ("Humidity", "%", 0), "uv": ("UV index", "", 1), "wind_speed": ("Wind speed", "m/s", 1)}
+
+
 @st.cache_resource
 def store():
     return get_store()
- 
- 
-@st.cache_data(ttl=600, show_spinner="Reading Feature Store ...")
+
+
+@st.cache_data(ttl=600, show_spinner="Loading data ...")
 def table(name: str) -> pd.DataFrame:
     return store().read(name)
- 
- 
-def local(ts) -> pd.Timestamp:
+
+
+def local(ts):
     return pd.Timestamp(ts) + pd.Timedelta(hours=C.LOCAL_UTC_OFFSET_HOURS)
- 
- 
+
+
+def card(col, title, value, note="", color=BLUE):
+    col.markdown(f'<div class="card" style="background:{color}"><div class="t">{title}</div>'
+                 f'<div class="v">{value}</div><div class="s">{note or "&nbsp;"}</div></div>', unsafe_allow_html=True)
+
+
+def uv_word(v):
+    return "Low" if v < 3 else "Medium" if v < 6 else "High" if v < 8 else "Very high"
+
+
+def wind_from(sin, cos):
+    return rules.compass(np.rad2deg(np.arctan2(sin, cos)) % 360)
+
+
+def chart(fig, height=300, **kw):
+    fig.update_layout(height=height, margin=dict(l=10, r=10, t=45, b=10), **kw)
+    return fig
+
+
 # ------------------------------------------------------------------ data
 feats, ledger = table(C.FG_FEATURES), table(C.FG_LEDGER)
-reports, alerts, state = table(C.FG_REPORTS), table(C.FG_ALERTS), table(C.FG_AGENT_STATE)
- 
+
 with st.sidebar:
     st.title("⛅ AgentWeather")
-    st.caption(f"24-hour weather & air-quality forecasts for **{C.CITY_NAME}**")
-    st.caption(f"Data store: `{store().name}`")
+    st.write(f"Weather and air-quality forecast for **{C.CITY_NAME}**")
     if st.button("🔄 Refresh data"):
         st.cache_data.clear()
         st.rerun()
-    if not feats.empty:
-        st.caption(f"Latest observation: {local(feats.ts.max()):%d %b %H:%M} local")
-    st.caption("Stack: MongoDB Atlas · LangGraph · GitHub Actions · Streamlit")
- 
+    st.caption("All times are Karachi local time." if C.CITY_NAME == "Karachi" else "All times are local time.")
+    st.caption("Built with MongoDB Atlas · LangGraph · GitHub Actions · Streamlit")
+
 if feats.empty:
-    st.warning("The feature store is empty. Run the backfill first (see README).")
+    st.warning("There is no data yet. Run the backfill workflow first.")
     st.stop()
 feats = feats.sort_values("ts").set_index("ts")
- 
+now, last = feats.index.max(), feats.sort_index().iloc[-1]
+
+st.title(f"⛅ {C.CITY_NAME} weather and air quality")
+age_h = (pd.Timestamp.now(tz="UTC").tz_localize(None) - now) / pd.Timedelta(hours=1)
+st.caption(f"Latest data: **{local(now):%A %d %b, %H:%M}**")
+if age_h > 3:
+    st.warning(f"⚠️ The data is **{age_h:.0f} hours old**. The hourly update has not run, so this forecast may be out of date.")
+
 tab_fc, tab_agents, tab_eda, tab_xai, tab_mon = st.tabs(
-    ["🌤 Forecast", "🤖 Agent activity", "📊 EDA", "🔍 Explainability", "🛰 Monitoring & drift"])
- 
+    ["🌤 Forecast", "🚨 Alerts and agents", "📊 Past data", "🔍 Why this forecast", "🩺 System health"])
+
 # ================================================================== FORECAST
 with tab_fc:
-    st.header(f"{C.CITY_NAME}: next 24 hours")
-    if ledger.empty:
-        st.info("No forecasts in the ledger yet - run the agent pipeline.")
-    else:
-        latest_issue = ledger.issued_at.max()
-        # Say out loud when what is shown is out of date: the dashboard never generates data itself,
-        # it only mirrors the Feature Store, so a stopped / skipped hourly run looks identical to a
-        # healthy one unless the age is surfaced.
-        data_age_h = (pd.Timestamp.utcnow().tz_localize(None) - feats.index.max()) / pd.Timedelta(hours=1)
-        if data_age_h > 3:
-            st.warning(f"The newest observation is **{data_age_h:.0f} h old** "
-                       f"({local(feats.index.max()):%d %b %H:%M} local). The hourly pipeline has not "
-                       "written fresh data — the forecast below is for that older date, not for tomorrow.")
-        cur = ledger[ledger.issued_at == latest_issue].set_index("metric_name")["forecast_value"]
-        if {"wind_dir_sin", "wind_dir_cos"} <= set(cur.index):
-            wd = rules.compass(np.rad2deg(np.arctan2(cur["wind_dir_sin"], cur["wind_dir_cos"])) % 360)
-        else:
-            wd = "-"
-        st.caption(f"Forecast for **{local(latest_issue + pd.Timedelta(hours=24)):%A %d %b, %H:%M}** (local time), "
-                   f"issued {local(latest_issue):%d %b %H:%M}")
-        cards = [
-            ("Air quality (US AQI)", f"{cur.get('aqi', np.nan):.0f}", rules.aqi_category(cur.get("aqi", 0))),
-            ("Temperature", f"{cur.get('temp', np.nan):.1f} °C", f"feels like {rules.heat_index_c(cur.get('temp', 0), cur.get('humidity', 50)):.0f} °C"),
-            ("Precipitation", f"{cur.get('precip_mm', 0):.1f} mm/h", f"rain probability {cur.get('rain', 0) * 100:.0f}%"),
-            ("Humidity", f"{cur.get('humidity', np.nan):.0f} %", ""),
-            ("UV index", f"{cur.get('uv', np.nan):.1f}", ""),
-            ("Wind", f"{cur.get('wind_speed', np.nan):.1f} m/s", f"from the {wd}"),
-        ]
-        cols = st.columns(6)
-        for c, (t, v, s) in zip(cols, cards):
-            c.markdown(f'<div class="card"><h4>{t}</h4><div class="v">{v}</div><div class="s">{s or "&nbsp;"}</div></div>', unsafe_allow_html=True)
- 
-        # ---- 24h curves: forecasts whose target time lies in the next 24 h (latest issue per target hour)
-        now = feats.index.max()
+    fut = pd.DataFrame()
+    if not ledger.empty:
         led = ledger.sort_values("issued_at").drop_duplicates(["metric_name", "target_ts"], keep="last")
         fut = led[(led.target_ts > now) & (led.target_ts <= now + pd.Timedelta(hours=24))]
-        panels = [("aqi", "AQI"), ("temp", "Temperature (°C)"), ("precip_mm", "Precipitation (mm/h)"),
-                  ("humidity", "Humidity (%)"), ("uv", "UV index"), ("wind_speed", "Wind speed (m/s)")]
-        st.subheader("Hour-by-hour outlook")
-        grid = st.columns(3)
-        for i, (m, label) in enumerate(panels):
+        fut = fut.pivot(index="target_ts", columns="metric_name", values="forecast_value").sort_index()
+        for col in ("aqi", "precip_mm", "rain", "uv", "wind_speed", "humidity"):
+            if col in fut:
+                fut[col] = fut[col].clip(lower=0)
+        if "rain" in fut:
+            fut["rain"] = fut["rain"].clip(upper=1)
+
+    st.subheader("Now")
+    c = st.columns(6)
+    cat = rules.aqi_category(last.aqi)
+    card(c[0], "Air quality (AQI)", f"{last.aqi:.0f}", cat, AQI_STYLE[cat][0])
+    card(c[1], "Temperature", f"{last.temp:.1f} °C", f"Feels like {rules.heat_index_c(last.temp, last.humidity):.0f} °C")
+    card(c[2], "Rain", f"{last.precip_mm:.1f} mm/h", "No rain" if last.precip_mm < 0.1 else "Raining")
+    card(c[3], "Humidity", f"{last.humidity:.0f} %")
+    card(c[4], "UV index", f"{last.uv:.1f}", uv_word(last.uv))
+    card(c[5], "Wind", f"{last.wind_speed:.1f} m/s", f"From {rules.compass(last.wind_dir)}")
+
+    st.subheader("Next 24 hours")
+    if fut.empty or not set(PANELS) <= set(fut.columns):
+        st.info("No forecast for the next 24 hours yet. It appears after the next hourly run.")
+    else:
+        peak_t = fut.aqi.idxmax()
+        peak_cat = rules.aqi_category(fut.aqi.max())
+        st.info(f"**Advice:** {AQI_STYLE[peak_cat][1]}  \nHighest AQI expected around **{local(peak_t):%H:%M}** ({local(peak_t):%a}).")
+        c = st.columns(6)
+        card(c[0], "Highest AQI", f"{fut.aqi.max():.0f}", peak_cat, AQI_STYLE[peak_cat][0])
+        card(c[1], "Temperature", f"{fut.temp.min():.0f} to {fut.temp.max():.0f} °C", "Lowest to highest")
+        chance = f"{fut.rain.max() * 100:.0f} %" if "rain" in fut else "-"
+        card(c[2], "Chance of rain", chance, f"Up to {fut.precip_mm.max():.1f} mm/h")
+        card(c[3], "Humidity", f"{fut.humidity.min():.0f} to {fut.humidity.max():.0f} %", "Lowest to highest")
+        card(c[4], "Highest UV", f"{fut.uv.max():.1f}", uv_word(fut.uv.max()))
+        direction = ""
+        if {"wind_dir_sin", "wind_dir_cos"} <= set(fut.columns):
+            direction = f"Mostly from {wind_from(fut.wind_dir_sin.mean(), fut.wind_dir_cos.mean())}"
+        card(c[5], "Strongest wind", f"{fut.wind_speed.max():.1f} m/s", direction)
+        if len(fut) < 20:
+            st.caption(f"Only {len(fut)} of 24 hours are available so far.")
+
+        st.subheader("Hour by hour")
+        st.caption("Grey line = what already happened. Blue line = forecast.")
+        hist = feats.tail(24)
+        grid = st.columns(2)
+        for i, (m, (name, unit, _)) in enumerate(PANELS.items()):
             fig = go.Figure()
-            hist = feats[m].tail(24)
-            fig.add_scatter(x=hist.index.map(local), y=hist.values, name="observed", line=dict(color="#718096"))
-            f = fut[fut.metric_name == m].sort_values("target_ts")
-            fig.add_scatter(x=f.target_ts.map(local), y=f.forecast_value, name="forecast", line=dict(color="#2b6cb0", width=3))
-            if m == "precip_mm":
-                p = fut[fut.metric_name == "rain"].sort_values("target_ts")
-                fig.add_scatter(x=p.target_ts.map(local), y=p.forecast_value, name="rain probability", yaxis="y2",
-                                line=dict(color="#38a169", dash="dot"))
-                fig.update_layout(yaxis2=dict(overlaying="y", side="right", range=[0, 1], showgrid=False))
-            fig.update_layout(title=label, height=260, margin=dict(l=10, r=10, t=40, b=10), legend=dict(orientation="h", y=-0.25))
-            grid[i % 3].plotly_chart(fig, width="stretch")
-        w = fut[fut.metric_name.isin(["wind_dir_sin", "wind_dir_cos"])].pivot(index="target_ts", columns="metric_name", values="forecast_value")
-        if not w.empty:
-            deg = (np.rad2deg(np.arctan2(w["wind_dir_sin"], w["wind_dir_cos"])) + 360) % 360
-            st.caption("Wind direction (degrees, hourly): " + ", ".join(f"{local(t):%H}h {rules.compass(d)}" for t, d in deg.items()))
-        if len(fut.target_ts.unique()) < 20:
-            st.caption("ℹ The curve fills up as the hourly pipeline keeps running (one forecast per hour).")
- 
+            fig.add_scatter(x=hist.index.map(local), y=hist[m], name="Past", line=dict(color="#a0aec0"))
+            fig.add_scatter(x=fut.index.map(local), y=fut[m], name="Forecast", line=dict(color=BLUE, width=3))
+            grid[i % 2].plotly_chart(chart(fig, 280, title=f"{name} ({unit})" if unit else name,
+                                           hovermode="x unified", legend=dict(orientation="h", y=-0.2)), width="stretch")
+
+        with st.expander("See the forecast as a table"):
+            out = pd.DataFrame({"Time": [f"{local(t):%a %H:%M}" for t in fut.index]})
+            for m, (name, unit, dec) in PANELS.items():
+                out[f"{name} ({unit})" if unit else name] = fut[m].round(dec).values
+            if "rain" in fut:
+                out["Chance of rain (%)"] = (fut.rain * 100).round(0).values
+            if {"wind_dir_sin", "wind_dir_cos"} <= set(fut.columns):
+                out["Wind from"] = [wind_from(s, k) for s, k in zip(fut.wind_dir_sin, fut.wind_dir_cos)]
+            st.dataframe(out, width="stretch", hide_index=True)
+
+    with st.expander("What do the AQI colours mean?"):
+        for (name, (color, advice)), rng in zip(AQI_STYLE.items(), ["0-50", "51-100", "101-150", "151-200", "201-300", "Above 300"]):
+            st.markdown(f'<span style="color:{color}">⬤</span> **{rng} {name}:** {advice}', unsafe_allow_html=True)
+
     st.subheader("📰 Weather report")
+    reports = table(C.FG_REPORTS)
     if reports.empty:
         st.info("No report yet.")
     else:
         r = reports.sort_values("generated_at").iloc[-1]
         text = str(r.report_text).split("\n", 1)
-        st.markdown(f'<div class="news"><h3>{text[0]}</h3>' + (f"<p>{text[1].strip()}</p>".replace("\n\n", "</p><p>") if len(text) > 1 else "") + "</div>", unsafe_allow_html=True)
-        st.caption(f"Written {local(r.generated_at):%d %b %H:%M} · trigger: {r.trigger} · written by: "
-                   f"{'LLM (' + r.llm_model + ')' if r.text_source == 'llm' else 'rule-based fallback template'}")
- 
+        body = f"<p>{text[1].strip()}</p>".replace("\n\n", "</p><p>") if len(text) > 1 else ""
+        st.markdown(f'<div class="news"><h3>{text[0]}</h3>{body}</div>', unsafe_allow_html=True)
+        writer = f"AI model ({r.llm_model})" if r.text_source == "llm" else "a fixed template (the AI model was not available)"
+        st.caption(f"Written on {local(r.generated_at):%d %b at %H:%M} by {writer}.")
+
 # ================================================================== AGENTS
 with tab_agents:
-    st.header("Agent activity")
-    st.subheader("🚨 Alerts (latest run)")
+    st.caption("Software agents check the forecast, warn about risks and write the report.")
+    alerts, state = table(C.FG_ALERTS), table(C.FG_AGENT_STATE)
+    st.subheader("Latest alerts")
     if alerts.empty:
-        st.success("No alerts have been raised yet.")
+        st.success("No alerts. Nothing dangerous is expected.")
     else:
-        last = alerts[alerts.issued_at == alerts.issued_at.max()]
-        for _, a in last.sort_values("alert_level", key=lambda s: s.map(rules.RANK), ascending=False).iterrows():
-            with st.expander(f"{LEVEL_ICON[a.alert_level]} {a.title} - {a.alert_level.upper()} (forecast {a.value:.1f}, threshold {a.threshold})", expanded=True):
-                st.markdown(f"**General public:** {a.message_public}")
-                st.markdown(f"**Sensitive groups:** {a.message_sensitive}")
+        latest = alerts[alerts.issued_at == alerts.issued_at.max()]
+        st.caption(f"Raised on {local(latest.issued_at.iloc[0]):%d %b at %H:%M}")
+        for _, a in latest.sort_values("alert_level", key=lambda s: s.map(rules.RANK), ascending=False).iterrows():
+            with st.expander(f"{LEVEL_ICON[a.alert_level]} {a.title} ({a.alert_level})", expanded=True):
+                st.markdown(f"**Everyone:** {a.message_public}")
+                st.markdown(f"**Sensitive people:** {a.message_sensitive}")
                 st.markdown(f"**Outdoor workers:** {a.message_workers}")
-                st.caption(f"Wording by: {a.text_source}")
+                st.caption(f"Forecast value {a.value:.1f}, alert limit {a.threshold}")
         with st.expander("Alert history"):
-            st.dataframe(alerts.sort_values("issued_at", ascending=False)[["issued_at", "title", "alert_level", "value", "is_new", "text_source"]].head(200), width="stretch")
-    st.subheader("Recent agent runs")
+            st.dataframe(alerts.sort_values("issued_at", ascending=False)[["issued_at", "title", "alert_level", "value"]].head(200),
+                         width="stretch", hide_index=True)
+
+    st.subheader("What the agents did")
+    rows = []
     if not state.empty:
-        rows = []
         for _, s in state.sort_values("saved_at", ascending=False).head(12).iterrows():
             for a in json.loads(s.state_json).get("activity", []):
-                rows.append({"run": local(s.saved_at).strftime("%d %b %H:%M"), "agent": a["agent"], "what happened": a["message"]})
+                rows.append({"Time": local(s.saved_at).strftime("%d %b %H:%M"), "Agent": a["agent"], "Action": a["message"]})
+    if rows:
         st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-    st.subheader("LLM calls")
+    else:
+        st.info("No agent runs yet.")
+
+    st.subheader("AI model calls")
     calls, fails = table(C.FG_LLM_CALLS), table(C.FG_FAILURES)
     if calls.empty:
-        st.info("No LLM calls logged yet.")
+        st.info("No AI model calls yet.")
     else:
-        ok = (calls.call_status == "success").mean()
+        good = calls[calls.call_status == "success"]
         c1, c2, c3 = st.columns(3)
-        c1.metric("Calls logged", len(calls))
-        c2.metric("Success rate", f"{ok:.0%}")
-        c3.metric("Median latency (successful)", f"{calls[calls.call_status == 'success'].latency_ms.median():.0f} ms" if ok else "-")
-        st.dataframe(calls.sort_values("logged_at", ascending=False)[["logged_at", "agent", "purpose", "model", "latency_ms", "call_status", "error_message"]].head(100), width="stretch", hide_index=True)
-        with st.expander("Inspect a prompt / response"):
-            row = calls.sort_values("logged_at", ascending=False).head(30).reset_index(drop=True)
-            i = st.number_input("Row (0 = newest)", 0, len(row) - 1, 0)
-            st.text_area("Prompt", row.loc[i, "prompt"], height=160)
-            st.text_area("Response", row.loc[i, "response_text"], height=160)
-    st.subheader("❌ Failed agent calls")
+        c1.metric("Total calls", len(calls))
+        c2.metric("Successful", f"{len(good) / len(calls):.0%}")
+        c3.metric("Typical answer time", f"{good.latency_ms.median() / 1000:.1f} s" if len(good) else "-")
+        with st.expander("Details of each call"):
+            st.dataframe(calls.sort_values("logged_at", ascending=False)[["logged_at", "agent", "purpose", "model", "latency_ms", "call_status", "error_message"]].head(100),
+                         width="stretch", hide_index=True)
+    st.subheader("Failed calls")
     if fails.empty:
-        st.success("No failures logged.")
+        st.success("No failures.")
     else:
-        st.dataframe(fails.sort_values("logged_at", ascending=False)[["logged_at", "agent", "component", "model", "error_type", "error_message", "resolution"]].head(200), width="stretch", hide_index=True)
- 
-# ================================================================== EDA
+        st.caption(f"{len(fails)} failures recorded. Each one shows how it was handled.")
+        st.dataframe(fails.sort_values("logged_at", ascending=False)[["logged_at", "agent", "component", "model", "error_type", "error_message", "resolution"]].head(200),
+                     width="stretch", hide_index=True)
+
+# ================================================================== PAST DATA
 with tab_eda:
-    st.header("Exploratory data analysis")
-    names = {"aqi": "AQI", "temp": "Temperature °C", "precip_mm": "Precipitation mm/h", "humidity": "Humidity %", "uv": "UV index", "wind_speed": "Wind speed m/s", "wind_dir": "Wind direction °"}
-    m = st.selectbox("Metric", list(names), format_func=names.get)
+    st.caption("Explore the history that the models learn from.")
+    names = {m: f"{n} ({u})" if u else n for m, (n, u, _) in PANELS.items()}
+    m = st.selectbox("Choose what to see", list(names), format_func=names.get)
     d = feats[[m]].dropna()
+    daily = d.set_axis(d.index.map(local)).resample("D").mean()
+    st.plotly_chart(chart(px.line(daily, y=m, title=f"{names[m]}: daily average"), labels=None, showlegend=False,
+                          xaxis_title=None, yaxis_title=None), width="stretch")
     c1, c2 = st.columns(2)
-    c1.plotly_chart(px.line(d.reset_index(), x="ts", y=m, title=f"{names[m]} over time").update_layout(height=300), width="stretch")
-    c2.plotly_chart(px.histogram(d, x=m, nbins=50, title="Distribution").update_layout(height=300), width="stretch")
-    c3, c4 = st.columns(2)
-    prof = d.assign(hour=d.index.hour)
-    c3.plotly_chart(px.box(prof, x="hour", y=m, title="Daily cycle (UTC hour)").update_layout(height=300), width="stretch")
-    ac = [d[m].autocorr(l) for l in range(1, 73)]
-    c4.plotly_chart(px.bar(x=list(range(1, 73)), y=ac, labels={"x": "lag (h)", "y": "autocorrelation"}, title="Autocorrelation (peak at 24 h = daily pattern)").update_layout(height=300), width="stretch")
-    c5, c6 = st.columns(2)
-    core = ["aqi", "temp", "precip_mm", "humidity", "uv", "wind_speed"]
-    c5.plotly_chart(px.imshow(feats[core].corr().round(2), text_auto=True, color_continuous_scale="RdBu_r", zmin=-1, zmax=1, title="Correlation").update_layout(height=380), width="stretch")
-    if "n_imputed" in feats:
-        miss = feats["n_imputed"].resample("D").sum()
-        c6.plotly_chart(px.bar(miss, title="Imputed values per day (data-quality check)").update_layout(height=380, showlegend=False), width="stretch")
-    st.dataframe(feats[core + ["wind_dir"]].describe().T.round(2), width="stretch")
- 
-# ================================================================== XAI
+    hourly = d.groupby(d.index.map(local).hour)[m].mean()
+    c1.plotly_chart(chart(px.bar(x=hourly.index, y=hourly.values, title="Average for each hour of the day"),
+                          xaxis_title="Hour", yaxis_title=None), width="stretch")
+    c2.plotly_chart(chart(px.histogram(d, x=m, nbins=50, title="How often each value happens"),
+                          xaxis_title=None, yaxis_title="Hours"), width="stretch")
+    with st.expander("More analysis"):
+        ac = [d[m].autocorr(lag) for lag in range(1, 73)]
+        st.plotly_chart(chart(px.bar(x=list(range(1, 73)), y=ac, labels={"x": "Hours apart", "y": "Similarity"},
+                                     title="Similarity with earlier hours (a peak at 24 means a daily pattern)")), width="stretch")
+        core = list(PANELS)
+        st.plotly_chart(chart(px.imshow(feats[core].corr().round(2), text_auto=True, color_continuous_scale="RdBu_r", zmin=-1, zmax=1,
+                                        title="Which values move together"), 420), width="stretch")
+        if "n_imputed" in feats:
+            st.plotly_chart(chart(px.bar(feats["n_imputed"].resample("D").sum(), title="Missing values filled in per day"),
+                                  showlegend=False), width="stretch")
+        st.dataframe(feats[core + ["wind_dir"]].describe().T.round(2), width="stretch")
+
+# ================================================================== EXPLAINABILITY
 with tab_xai:
-    st.header("Why does the model predict this?")
+    st.caption("Which information the model used most to make its forecast (SHAP and LIME).")
     ex = table(C.FG_EXPLAIN)
     if ex.empty:
-        st.info("Explanations are created by the training pipeline - run it once.")
+        st.info("Explanations appear after the training workflow runs.")
     else:
-        ex = ex[ex.trained_at == ex.trained_at.max()]
-        metric = st.selectbox("Target", sorted(ex.metric_name.unique()), format_func=lambda x: C.METRIC_LABELS.get(x, x))
+        options = sorted(ex.metric_name.unique())
+        metric = st.selectbox("Choose a forecast", options, format_func=lambda x: C.METRIC_LABELS.get(x, x))
+        one = ex[ex.metric_name == metric]
+        one = one[one.trained_at == one.trained_at.max()]
         a, b = st.columns(2)
-        s = ex[(ex.metric_name == metric) & (ex.method == "shap")].sort_values("weight")
-        a.plotly_chart(px.bar(s, x="weight", y="feature_name", orientation="h", title="SHAP - global importance (mean |impact|)").update_layout(height=480), width="stretch")
-        l = ex[(ex.metric_name == metric) & (ex.method == "lime")].sort_values("weight")
-        b.plotly_chart(px.bar(l, x="weight", y="feature_name", orientation="h", color=l.weight > 0, title="LIME - why the newest validation forecast came out as it did").update_layout(height=480, showlegend=False), width="stretch")
-        st.caption("Explanations are computed on the Random Forest of each target. SHAP: average push (in target units) a feature gives to the forecast. LIME: positive = pushes the forecast up, negative = down, for one specific forecast.")
- 
-# ================================================================== MONITORING
+        s = one[one.method == "shap"].sort_values("weight")
+        a.plotly_chart(chart(px.bar(s, x="weight", y="feature_name", orientation="h", title="SHAP: what matters most overall"),
+                             480, xaxis_title="Importance", yaxis_title=None), width="stretch")
+        li = one[one.method == "lime"].sort_values("weight")
+        b.plotly_chart(chart(px.bar(li, x="weight", y="feature_name", orientation="h", title="LIME: one example forecast"),
+                             480, xaxis_title="Pushes down  |  pushes up", yaxis_title=None), width="stretch")
+        st.caption("Longer bar = stronger effect. These explanations are made with the Random Forest model of each forecast.")
+
+# ================================================================== SYSTEM HEALTH
 with tab_mon:
-    st.header("Model performance & drift")
     mm, dl = table(C.FG_MODEL_METRICS), table(C.FG_DRIFT)
+    st.subheader("How good are the models?")
     if mm.empty:
         st.info("No training runs yet.")
     else:
-        run = mm[mm.trained_at == mm.trained_at.max()]
-        st.subheader(f"Latest training run ({local(run.trained_at.iloc[0]):%d %b %H:%M})")
-        st.dataframe(run[["metric_name", "model_name", "family", "rmse", "mae", "r2", "skill_vs_naive", "beats_baseline", "is_champion", "promoted"]].round(3), width="stretch", hide_index=True)
-        st.plotly_chart(px.bar(run, x="metric_name", y="skill_vs_naive", color="model_name", barmode="group", title="Skill vs naive baseline (>0 = beats 'same as 24 h ago')").update_layout(height=380), width="stretch")
-        hist = mm[mm.is_champion].sort_values("trained_at")
-        st.plotly_chart(px.line(hist, x="trained_at", y="rmse", color="metric_name", title="Champion validation RMSE per training run").update_layout(height=320), width="stretch")
-        st.caption(f"Promotions so far: {int(mm.promoted.sum())} · training runs: {mm.trained_at.nunique()}")
-    st.subheader("Drift")
+        st.caption("We compare each model with a simple guess: 'the same as 24 hours ago'. A positive improvement means the model is better.")
+        best = mm[mm.is_champion].sort_values("trained_at").drop_duplicates("metric_name", keep="last")
+        view = pd.DataFrame({"Forecast": best.metric_name.map(lambda x: C.METRIC_LABELS.get(x, x)), "Model in use": best.model_name,
+                             "Average error (RMSE)": best.rmse.round(2), "Improvement over simple guess (%)": (best.skill_vs_naive * 100).round(0),
+                             "Last checked": [f"{local(t):%d %b %H:%M}" for t in best.trained_at]})
+        st.dataframe(view, width="stretch", hide_index=True)
+        with st.expander("All models from the latest training run"):
+            run = mm[mm.trained_at == mm.trained_at.max()]
+            st.dataframe(run[["metric_name", "model_name", "family", "rmse", "mae", "r2", "skill_vs_naive", "is_champion", "promoted"]].round(3),
+                         width="stretch", hide_index=True)
+    st.subheader("Has the data changed? (drift)")
     if dl.empty:
-        st.info("No drift checks logged yet.")
+        st.info("No drift checks yet.")
     else:
         latest = dl[dl.logged_at == dl.logged_at.max()]
-        st.plotly_chart(px.bar(latest, x="metric_name", y="score", color="drift_type", barmode="group", title="Latest drift scores (PSI for data, RMSE ratio for model)").update_layout(height=340), width="stretch")
-        ev = dl[dl.drifted].sort_values("logged_at", ascending=False)
-        st.metric("Drift events (all time)", len(ev))
-        st.dataframe(ev[["logged_at", "metric_name", "drift_type", "score", "threshold", "action_taken"]].head(200), width="stretch", hide_index=True) if len(ev) else st.success("No drift events so far.")
-        st.dataframe(dl.sort_values("logged_at", ascending=False).head(100), width="stretch", hide_index=True)
+        changed = sorted(latest[latest.drifted].metric_name.unique())
+        if changed:
+            st.warning("Recent data or errors differ from what the model learned for: "
+                       + ", ".join(C.METRIC_LABELS.get(x, x) for x in changed))
+        else:
+            st.success("No important change found in the latest check.")
+        with st.expander("Drift scores and history"):
+            st.plotly_chart(chart(px.bar(latest, x="metric_name", y="score", color="drift_type", barmode="group",
+                                         title="Latest drift scores"), 340), width="stretch")
+            st.dataframe(dl.sort_values("logged_at", ascending=False)[["logged_at", "metric_name", "drift_type", "score", "threshold", "drifted", "action_taken"]].head(200),
+                         width="stretch", hide_index=True)
