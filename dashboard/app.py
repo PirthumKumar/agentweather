@@ -246,7 +246,7 @@ with tab_eda:
     m = st.selectbox("Choose what to see", list(names), format_func=names.get)
     d = feats[[m]].dropna()
     daily = d.set_axis(d.index.map(local)).resample("D").mean()
-    st.plotly_chart(chart(px.line(daily, y=m, title=f"{names[m]}: daily average"), labels=None, showlegend=False,
+    st.plotly_chart(chart(px.line(daily, y=m, title=f"{names[m]}: daily average"), showlegend=False,
                           xaxis_title=None, yaxis_title=None), width="stretch")
     c1, c2 = st.columns(2)
     hourly = d.groupby(d.index.map(local).hour)[m].mean()
