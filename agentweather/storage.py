@@ -2,11 +2,12 @@
 
 One small interface (`Store.read` / `Store.append`) with two back-ends:
 
-* Hopsworks Feature Store  - used automatically when HOPSWORKS_API_KEY is set
+* MongoDB Atlas            - used automatically when MONGODB_URI is set (feature store + logs)
+* Hopsworks Feature Store  - used when only HOPSWORKS_API_KEY is set
 * Local parquet folder     - used otherwise (lets you develop & test with no account)
 
-Every table in the project (raw data, features, ledger, logs ...) is a Hopsworks
-Feature Group, so "store all logs in the Feature Store" is satisfied by construction.
+Every table in the project (raw data, features, ledger, logs ...) is a MongoDB
+collection (or a Hopsworks Feature Group), so "store all logs in the Feature Store" is satisfied by construction.
 All timestamps are stored as timezone-naive UTC.
 """
 from __future__ import annotations
@@ -150,6 +151,81 @@ class LocalStore:
         if sort_col in out.columns:
             out = out.sort_values(sort_col)
         out.reset_index(drop=True).to_parquet(self._path(name), index=False)
+
+
+def _to_bson(v):
+    """numpy / pandas scalars -> plain Python values MongoDB accepts (NaN / NaT -> None)."""
+    if isinstance(v, (list, tuple)):
+        return [_to_bson(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _to_bson(x) for k, x in v.items()}
+    if v is None or (pd.api.types.is_scalar(v) and pd.isna(v)):
+        return None
+    if isinstance(v, pd.Timestamp):
+        return v.to_pydatetime()
+    return v.item() if hasattr(v, "item") else v
+
+
+def mongo_database():
+    """Connect to Atlas. Error text is reduced to the error type so the URI never reaches a (public) log."""
+    if "<" in C.MONGODB_URI or not C.MONGODB_URI.startswith("mongodb"):
+        raise RuntimeError("MONGODB_URI is not valid: it must start with mongodb and contain no < > signs")
+    from pymongo import MongoClient   # lazy: tests and local runs do not need it
+
+    try:
+        client = MongoClient(C.MONGODB_URI, serverSelectionTimeoutMS=30000,
+                             compressors="zlib")   # free tier limits network transfer
+        client.admin.command("ping")
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not connect to MongoDB ({type(exc).__name__}). Check the password inside MONGODB_URI "
+            "and the Atlas IP Access List.") from None
+    return client[C.MONGODB_DB]
+
+
+class MongoStore:
+    """One collection per table; the primary key is the document _id, so re-writing a row replaces it."""
+
+    name = "mongodb"
+    CACHE_SECONDS = 120    # one run reads the same table several times
+    BATCH = 1000
+
+    def __init__(self, db=None) -> None:
+        self.db = db if db is not None else mongo_database()
+        self._cache: dict = {}
+
+    def read(self, name: str) -> pd.DataFrame:
+        hit = self._cache.get(name)
+        if hit and time.time() - hit[0] < self.CACHE_SECONDS:
+            return hit[1].copy()
+        # a failed read raises: it must never look like "no history"
+        df = pd.DataFrame(list(self.db[name].find({}, {"_id": 0})))
+        if not df.empty:
+            for c in df.columns[df.isna().all()]:
+                if c not in TIME_COLS:
+                    df[c] = df[c].astype("float64")
+            df = normalise_times(df)
+            sort_col = TABLES[name][1]
+            if sort_col in df.columns:
+                df = df.sort_values(sort_col, kind="stable").reset_index(drop=True)
+        self._cache[name] = (time.time(), df)
+        return df.copy()
+
+    def append(self, name: str, df: pd.DataFrame, retries: int = 3) -> None:
+        if df is None or df.empty:
+            return
+        from pymongo import ReplaceOne
+
+        pk = TABLES[name][0]
+        ops = []
+        for row in normalise_times(df).to_dict("records"):
+            doc = {k: _to_bson(v) for k, v in row.items()}
+            doc["_id"] = doc[pk[0]] if len(pk) == 1 else "|".join(str(doc[k]) for k in pk)
+            ops.append(ReplaceOne({"_id": doc["_id"]}, doc, upsert=True))
+        self._cache.pop(name, None)
+        for i in range(0, len(ops), self.BATCH):
+            self.db[name].bulk_write(ops[i:i + self.BATCH], ordered=False)
+        log.info("Wrote %d rows into %s on MongoDB", len(ops), name)
 
 
 class HopsworksStore:
@@ -335,6 +411,9 @@ class HopsworksStore:
 @lru_cache(maxsize=1)
 def get_store():
     backend = C.STORAGE_BACKEND
+    if backend == "mongodb" or (backend == "auto" and C.MONGODB_URI):
+        log.info("Using MongoDB Atlas feature store")
+        return MongoStore()
     if backend == "hopsworks" or (backend == "auto" and C.HOPSWORKS_API_KEY):
         log.info("Using Hopsworks feature store")
         return HopsworksStore()
