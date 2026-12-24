@@ -69,7 +69,9 @@ def test_full_graph_runs_without_models_or_llm(backfilled):
     final = agent_run.run()                                   # no champion + no LLM -> every fallback path
     assert set(final["forecast"]) >= {"aqi", "temp", "rain_prob", "wind_dir"}
     store = get_store()
-    assert len(store.read(C.FG_LEDGER)) == len(C.METRICS)
+    ledger = store.read(C.FG_LEDGER)
+    assert len(ledger) == len(C.METRICS) * C.HORIZON          # one forecast per hour of the next day
+    assert (ledger.target_ts > final["origin"]).all() and ledger.target_ts.nunique() == C.HORIZON
     assert len(store.read(C.FG_REPORTS)) == 1 and len(store.read(C.FG_AGENT_STATE)) == 1
     assert len(store.read(C.FG_FAILURES)) > 0
  
