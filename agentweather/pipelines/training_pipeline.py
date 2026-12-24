@@ -19,7 +19,10 @@ if __name__ == "__main__":
     ap.add_argument("--reason", default="scheduled")
     ap.add_argument("--no-explain", action="store_true")
     a = ap.parse_args()
-    summary = run_training(get_store(), get_registry(), reason=a.reason, explain=not a.no_explain)
+    store = get_store()
+    summary = run_training(store, get_registry(), reason=a.reason, explain=not a.no_explain)
+    if store.name == "hopsworks":
+        store.materialize()
     pd.set_option("display.width", 200)
     print(summary[["metric_name", "model_name", "family", "rmse", "mae", "r2", "skill_vs_naive",
                    "beats_baseline", "is_champion", "promoted"]].round(3).to_string(index=False))
