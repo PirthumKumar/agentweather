@@ -99,7 +99,8 @@ def run(now: pd.Timestamp | None = None, raw_override: pd.DataFrame | None = Non
         store.append(C.FG_FEATURES, out)
         log.info("Upserted %d feature rows (%s -> %s)", len(out), out.ts.min(), out.ts.max())
     except Exception as exc:
-        log.error("Could not store feature rows (pipeline still completed): %s", str(exc)[:200])
+        log.error("Could not store feature rows: %s", str(exc)[:200])
+        raise   # show the run as failed instead of green with no data written
     return out
  
  
