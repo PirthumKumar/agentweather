@@ -92,7 +92,10 @@ with st.sidebar:
     st.caption("Built with MongoDB Atlas · LangGraph · GitHub Actions · Streamlit")
 
 if feats.empty:
-    st.warning("There is no data yet. Run the backfill workflow first.")
+    if store().name != "mongodb":
+        st.error("Not connected to MongoDB. Open the app Settings, then Secrets, add MONGODB_URI, save and reboot the app.")
+    else:
+        st.warning(f"Connected to MongoDB, but database '{C.MONGODB_DB}' has no data. Check MONGODB_DB in Secrets, then press Refresh data.")
     st.stop()
 feats = feats.sort_values("ts").set_index("ts")
 now, last = feats.index.max(), feats.sort_index().iloc[-1]
