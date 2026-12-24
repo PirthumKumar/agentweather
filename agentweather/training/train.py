@@ -90,7 +90,7 @@ def run_training(store, registry, reason: str = "scheduled", metrics: list[str] 
         # ---- champion / challenger: re-score the CURRENT champion on the SAME validation window
         champ, champ_info = registry.get_champion(metric)
         champ_rmse = _rmse_of(champ, df, origins, metric) if champ is not None else np.inf
-        promoted = bool(best_m["rmse"] < champ_rmse)
+        promoted = bool(best_m["rmse"] < champ_rmse * (1 - 1e-6))  # ignore float rounding noise
         version = champ_info["version"] if champ_info else None
         if promoted:
             info = {"family": best_model.family, "model_name": best_model.name, "val_rmse": best_m["rmse"],
