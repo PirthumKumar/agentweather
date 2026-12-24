@@ -64,6 +64,31 @@ def ledger_rows(origin: pd.Timestamp, raw: dict, used: dict) -> list[dict]:
     return rows
  
  
+class _CachedRegistry:
+    """Load each champion once per run, not once per forecast hour."""
+
+    def __init__(self, registry):
+        self.registry, self.cache = registry, {}
+
+    def get_champion(self, metric):
+        if metric not in self.cache:
+            self.cache[metric] = self.registry.get_champion(metric)
+        return self.cache[metric]
+
+
+def fill_outlook(store, registry, df: pd.DataFrame, run_log: RunLog) -> None:
+    """Add the forecasts still missing for the earlier hours of the last day. Their targets are
+    all in the future, so the dashboard gets a full next-24h curve even if hourly runs were skipped."""
+    ledger = store.read(C.FG_LEDGER)
+    have = set(ledger["forecast_id"]) if not ledger.empty else set()
+    for past in df.index[-C.HORIZON:-1]:
+        if pd.isna(df.at[past, "temp"]) or f"{past:%Y%m%d%H}_temp" in have:
+            continue
+        raw, used = predict_dict(df, registry, past)
+        for r in ledger_rows(past, raw, used):
+            run_log.add(C.FG_LEDGER, **r)
+
+
 def run(store, registry, run_log: RunLog) -> dict:
     # Retry the read: the Feature Store read occasionally comes back short while its offline
     # table is being rewritten, and forecasting from a stale origin silently freezes the ledger
@@ -82,9 +107,11 @@ def run(store, registry, run_log: RunLog) -> dict:
     if age_h > 3:
         run_log.failure("forecast_agent", "data", "stale_features",
                         f"Newest features are {age_h:.1f} h old (origin {origin})", resolution="forecast from stale data")
+    registry = _CachedRegistry(registry)
     raw, used = predict_dict(df, registry, origin, run_log)
     for r in ledger_rows(origin, raw, used):
         run_log.add(C.FG_LEDGER, **r)
+    fill_outlook(store, registry, df, run_log)
     fc = to_forecast_dict(raw)
     return {"origin": origin, "target_ts": origin + pd.Timedelta(hours=C.HORIZON), "forecast": fc,
             "raw_forecast": raw, "models_used": {m: u[0] for m, u in used.items()},
