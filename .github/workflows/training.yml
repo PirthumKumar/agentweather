@@ -20,8 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
-      HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
+      MONGODB_URI: ${{ secrets.MONGODB_URI }}
       CITY_NAME: ${{ vars.CITY_NAME || 'Karachi' }}
       CITY_LAT: ${{ vars.CITY_LAT || '24.8608' }}
       CITY_LON: ${{ vars.CITY_LON || '67.0104' }}
