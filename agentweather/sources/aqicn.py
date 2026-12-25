@@ -30,6 +30,20 @@ def _km(lat1, lon1, lat2, lon2) -> float:
     return 12742 * math.asin(math.sqrt(a))
  
  
+def _log_nearby() -> None:
+    """Log nearby stations that report a value, to help choose AQICN_STATION."""
+    box = f"{C.LAT - 0.4},{C.LON - 0.4},{C.LAT + 0.4},{C.LON + 0.4}"
+    j = get_json("https://api.waqi.info/v2/map/bounds",
+                 {"latlng": box, "networks": "all", "token": C.AQICN_TOKEN})
+    if not j or j.get("status") != "ok" or not isinstance(j.get("data"), list):
+        return
+    live = [s for s in j["data"] if _num(s.get("aqi")) is not None]
+    log.info("AQICN nearby stations with a value: %d", len(live))
+    for s in live[:25]:
+        st = s.get("station", {})
+        log.info("  uid=%s aqi=%s time=%s name=%s", s.get("uid"), s.get("aqi"), st.get("time"), st.get("name"))
+
+
 def fetch_current() -> dict:
     if not C.AQICN_TOKEN:
         log.warning("AQICN_TOKEN not set - skipping AQICN")
@@ -37,6 +51,10 @@ def fetch_current() -> dict:
     target = C.AQICN_STATION or f"geo:{C.LAT};{C.LON}"
     j = get_json(f"https://api.waqi.info/feed/{target}/", {"token": C.AQICN_TOKEN})
     if not j or j.get("status") != "ok":
+        # on an error AQICN puts the reason (a short text) in "data"
+        log.warning("AQICN %s: status=%s reason=%s", target,
+                    (j or {}).get("status"), (j or {}).get("data"))
+        _log_nearby()
         return {}
     d = j["data"]
     geo = d.get("city", {}).get("geo")
@@ -44,10 +62,16 @@ def fetch_current() -> dict:
         km = _km(C.LAT, C.LON, float(geo[0]), float(geo[1]))
         if km > C.AQICN_MAX_KM:
             log.warning("AQICN station '%s' is %.0f km away - ignored", d.get("city", {}).get("name"), km)
+            _log_nearby()
             return {}
     iaqi = d.get("iaqi", {})
-    return {
+    out = {
         "aq_aqi": _num(d.get("aqi")),
         "aq_pm25": _num(iaqi.get("pm25", {}).get("v")),
         "aq_pm10": _num(iaqi.get("pm10", {}).get("v")),
     }
+    log.info("AQICN %s (%s) updated %s: %s", target, d.get("city", {}).get("name"),
+             d.get("time", {}).get("s"), out)
+    if all(v is None for v in out.values()):
+        _log_nearby()
+    return out
