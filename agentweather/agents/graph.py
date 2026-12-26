@@ -70,12 +70,13 @@ def build_graph(store, registry, run_log: RunLog, llm: LLMClient):
         if "forecast" not in state:
             return "skip"
         last = state.get("persisted", {}).get("last_report_at")
-        go, why = report_agent.should_run(pd.Timestamp(utcnow()), state.get("new_alert", False), last)
-        state["report_trigger"] = why
+        go, _ = report_agent.should_run(pd.Timestamp(utcnow()), state.get("new_alert", False), last)
         return "report" if go else "skip"
  
     def report_node(state):
-        why = state.get("report_trigger") or "new_alert"
+        # worked out here: a change made to the state inside the routing function is not kept
+        last = state.get("persisted", {}).get("last_report_at")
+        _, why = report_agent.should_run(pd.Timestamp(utcnow()), state.get("new_alert", False), last)
         upd = report_agent.run(state["forecast"], state.get("alerts", []), state["target_ts"], why, llm, run_log)
         upd["last_report_at"] = utcnow().isoformat()
         return upd
