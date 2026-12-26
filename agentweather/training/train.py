@@ -20,6 +20,7 @@ from ..models.base import NaiveModel, regression_metrics
 from ..models.lstm_model import TORCH_OK, LSTMModel
 from ..models.sarimax_model import SarimaxModel
 from ..models.sklearn_models import RandomForestModel, RidgeModel
+from ..agents.drift_agent import psi
  
 log = logging.getLogger(__name__)
  
@@ -68,7 +69,7 @@ def run_training(store, registry, reason: str = "scheduled", metrics: list[str] 
  
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     run_label = now.strftime("%Y%m%dT%H%M%S")
-    rows, fitted_rf = [], {}
+    rows, fitted_rf, champions = [], {}, {}
     for metric in (metrics or C.METRICS):
         y_true = df.loc[origins, f"target_{metric}"]
         results = []
@@ -104,6 +105,7 @@ def run_training(store, registry, reason: str = "scheduled", metrics: list[str] 
             log.info("KEPT champion for %s (v%s %s, RMSE %.4f <= challenger %.4f)", metric, version,
                      champ_info.get("model_name"), champ_rmse, best_m["rmse"])
             champion_name, champion_family = champ_info.get("model_name"), champ_info.get("family")
+        champions[metric] = best_model if promoted else champ
  
         for model, m in results:
             is_champ = model.name == champion_name
@@ -123,24 +125,46 @@ def run_training(store, registry, reason: str = "scheduled", metrics: list[str] 
     if explain:
         try:
             from .explain import explain_models
-            explain_models(store, df, train_end, origins, fitted_rf, now)
+            explain_models(store, df, train_end, origins, fitted_rf, champions, now)
         except Exception as exc:  # explainability must never block model promotion
             log.exception("Explainability step failed: %s", exc)
     return summary
  
  
+def _reference(x: np.ndarray) -> tuple[list, list]:
+    """Inner decile edges and the share of values in each bin."""
+    edges = np.unique(np.quantile(x, np.linspace(0, 1, 11)))[1:-1]
+    counts, _ = np.histogram(x, bins=np.r_[-np.inf, edges, np.inf])
+    return [float(e) for e in edges], (counts / counts.sum()).tolist()
+
+
+def normal_limit(x: np.ndarray, week: int = C.DRIFT_LIVE_HOURS) -> float:
+    """PSI that 95 % of ordinary weeks of this season stay below (never under PSI_THRESHOLD).
+    One week of hourly weather naturally differs a lot from a whole season, so a fixed 0.25
+    flags drift almost every time."""
+    scores = []
+    for start in range(0, len(x) - week + 1, week):
+        rest = np.r_[x[:start], x[start + week:]]
+        if len(rest) >= week:
+            edges, expected = _reference(rest)
+            scores.append(psi(x[start:start + week], edges, expected))
+    return max(C.PSI_THRESHOLD, float(np.quantile(scores, 0.95))) if scores else C.PSI_THRESHOLD
+
+
 def _save_drift_reference(store, df: pd.DataFrame, train_end, now) -> None:
-    """Store decile edges + expected bin proportions of each core variable in the TRAINING
-    window. The Drift Agent compares live data against them with the PSI statistic."""
+    """Store decile edges, expected bin shares and the drift limit of each core variable, using
+    training rows from the SAME SEASON as the live data (day of year within 30 days)."""
     tr = df.loc[:train_end]
+    gap = np.abs(tr.index.dayofyear - df.index.max().dayofyear)
+    season = tr[np.minimum(gap, 365 - gap) <= 30]
+    if len(season) < 4 * C.DRIFT_LIVE_HOURS:     # not enough history yet: use everything
+        season = tr
     rows = []
     for v in CORE:
-        x = tr[v].dropna().values
-        edges = np.unique(np.quantile(x, np.linspace(0, 1, 11)))
-        inner = np.r_[-np.inf, edges[1:-1], np.inf]
-        counts, _ = np.histogram(x, bins=inner)
+        x = season[v].dropna().values
+        edges, expected = _reference(x)
         rows.append({"ref_id": f"{now:%Y%m%dT%H%M%S}_{v}", "trained_at": now, "metric_name": v,
-                     "edges_json": json.dumps([float(e) for e in edges[1:-1]]),
-                     "expected_json": json.dumps((counts / counts.sum()).tolist()),
-                     "n_train": int(len(x)), "mean": float(x.mean()), "std": float(x.std())})
+                     "edges_json": json.dumps(edges), "expected_json": json.dumps(expected),
+                     "threshold": normal_limit(x), "n_train": int(len(x)),
+                     "mean": float(x.mean()), "std": float(x.std())})
     store.append(C.FG_DRIFT_REF, pd.DataFrame(rows))
