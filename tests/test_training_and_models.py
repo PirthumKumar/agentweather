@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
  
 from agentweather import config as C
 from agentweather.models.base import NaiveModel, regression_metrics
@@ -59,3 +60,11 @@ def test_lstm_trains_if_torch_available(backfilled):
     m.fit(df, train_end)
     p = m.predict_origins(df, origins)
     assert len(p) == len(origins) and p.notna().all()
+
+
+def test_every_champion_is_explained(backfilled):
+    pytest.importorskip("shap")
+    store, reg = get_store(), get_registry()
+    run_training(store, reg, metrics=["temp"], explain=True)
+    ex = store.read(C.FG_EXPLAIN)
+    assert {"permutation", "shap", "lime"} <= set(ex.method)
