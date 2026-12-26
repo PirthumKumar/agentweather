@@ -173,8 +173,9 @@ if page == PAGES[0]:
 
 # ================================================================== NEXT 24 HOURS
 if page == PAGES[1] and ready:
-    pick = st.radio("Show chart for", list(PANELS), format_func=lambda k: PANELS[k][0], horizontal=True)
-    name, unit, dec = PANELS[pick]
+    choices = {**PANELS, "rain": ("Chance of rain", "0 to 1", 2)} if "rain" in fut else PANELS
+    pick = st.radio("Show chart for", list(choices), format_func=lambda k: choices[k][0], horizontal=True)
+    name, unit, dec = choices[pick]
     hist = feats.tail(24)
     fig = go.Figure()
     fig.add_scatter(x=hist.index.map(local), y=hist[pick], name="Already happened", line=dict(color="#a0aec0"))
@@ -221,17 +222,18 @@ if page == PAGES[3]:
     st.caption("Software agents check the forecast, warn about risks and write the report.")
     alerts, state = table(C.FG_ALERTS), table(C.FG_AGENT_STATE)
     st.subheader("Latest alerts")
-    if alerts.empty:
-        st.success("No alerts. Nothing dangerous is expected.")
-    else:
-        latest = alerts[alerts.issued_at == alerts.issued_at.max()]
-        st.caption(f"Raised on {local(latest.issued_at.iloc[0]):%d %b at %H:%M}")
-        for _, a in latest.sort_values("alert_level", key=lambda s: s.map(rules.RANK), ascending=False).iterrows():
-            with st.expander(f"{LEVEL_ICON[a.alert_level]} {a.title} ({a.alert_level})", expanded=True):
-                st.markdown(f"**Everyone:** {a.message_public}")
-                st.markdown(f"**Sensitive people:** {a.message_sensitive}")
-                st.markdown(f"**Outdoor workers:** {a.message_workers}")
-                st.caption(f"Forecast value {a.value:.1f}, alert limit {a.threshold}")
+    active = {}
+    if not state.empty:
+        active = json.loads(state.sort_values("saved_at").iloc[-1].state_json).get("active_alerts") or {}
+    if not active:
+        st.success("No alerts right now. Nothing dangerous is expected.")
+    for rule_id, info in sorted(active.items(), key=lambda x: rules.RANK[x[1]["alert_level"]], reverse=True):
+        level, text = info["alert_level"], info["messages"]
+        with st.expander(f"{LEVEL_ICON[level]} {rules.RULES[rule_id][3]} ({level})", expanded=True):
+            st.markdown(f"**Everyone:** {text['public']}")
+            st.markdown(f"**Sensitive people:** {text['sensitive']}")
+            st.markdown(f"**Outdoor workers:** {text['workers']}")
+    if not alerts.empty:
         with st.expander("Alert history"):
             st.dataframe(alerts.sort_values("issued_at", ascending=False)[["issued_at", "title", "alert_level", "value"]].head(200),
                          width="stretch", hide_index=True)
@@ -294,6 +296,13 @@ if page == PAGES[4]:
             st.plotly_chart(chart(px.bar(feats["n_imputed"].resample("D").sum(), title="Missing values filled in per day"),
                                   showlegend=False), width="stretch")
         st.dataframe(feats[core + ["wind_dir"]].describe().T.round(2), width="stretch")
+        rainy = (feats.precip_mm >= 0.1).groupby(feats.index.map(local).month).mean() * 100
+        st.plotly_chart(chart(px.bar(x=rainy.index, y=rainy.values, title="Share of hours with rain, by month (%)"),
+                              xaxis_title="Month", yaxis_title=None), width="stretch")
+        sector = feats.wind_dir.dropna().map(rules.compass).value_counts()
+        order = [rules.compass(d * 22.5) for d in range(16)]
+        st.plotly_chart(chart(px.bar_polar(r=sector.reindex(order, fill_value=0).values, theta=order,
+                                           title="Where the wind comes from (hours)"), 420), width="stretch")
 
 # ================================================================== EXPLAINABILITY
 if page == PAGES[5]:
@@ -306,6 +315,14 @@ if page == PAGES[5]:
         metric = st.selectbox("Choose a forecast", options, format_func=lambda x: C.METRIC_LABELS.get(x, x))
         one = ex[ex.metric_name == metric]
         one = one[one.trained_at == one.trained_at.max()]
+        perm = one[one.method == "permutation"].sort_values("weight")
+        if len(perm):
+            st.plotly_chart(chart(px.bar(perm, x="weight", y="feature_name", orientation="h",
+                                         title=f"Model in use ({perm.model_name.iloc[0]}): what it relies on"),
+                                  420, xaxis_title="Error added when this input is shuffled", yaxis_title=None), width="stretch")
+        trees = one[one.method == "shap"]
+        if "model_name" in trees and len(trees):
+            st.caption(f"SHAP and LIME below explain the {trees.model_name.iloc[0]} model of this forecast.")
         a, b = st.columns(2)
         s = one[one.method == "shap"].sort_values("weight")
         a.plotly_chart(chart(px.bar(s, x="weight", y="feature_name", orientation="h", title="SHAP: what matters most overall"),
@@ -313,7 +330,7 @@ if page == PAGES[5]:
         li = one[one.method == "lime"].sort_values("weight")
         b.plotly_chart(chart(px.bar(li, x="weight", y="feature_name", orientation="h", title="LIME: one example forecast"),
                              480, xaxis_title="Pushes down  |  pushes up", yaxis_title=None), width="stretch")
-        st.caption("Longer bar = stronger effect. These explanations are made with the Random Forest model of each forecast.")
+        st.caption("Longer bar = stronger effect.")
 
 # ================================================================== SYSTEM HEALTH
 if page == PAGES[6]:
@@ -323,6 +340,7 @@ if page == PAGES[6]:
         st.info("No training runs yet.")
     else:
         st.caption("We compare each model with a simple guess: 'the same as 24 hours ago'. A positive improvement means the model is better.")
+        st.caption("Rain is hard to predict here because it is very rare, so treat the rain forecast with care.")
         best = mm[mm.is_champion].sort_values("trained_at").drop_duplicates("metric_name", keep="last")
         view = pd.DataFrame({"Forecast": best.metric_name.map(lambda x: C.METRIC_LABELS.get(x, x)), "Model in use": best.model_name,
                              "Average error (RMSE)": best.rmse.round(2), "Improvement over simple guess (%)": (best.skill_vs_naive * 100).round(0),
