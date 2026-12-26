@@ -46,6 +46,19 @@ def fetch_live_raw(now: pd.Timestamp, since: pd.Timestamp | None = None) -> pd.D
     return rows.sort_values("ts").reset_index(drop=True)
  
  
+def keep_stored(raw_new: pd.DataFrame, stored: pd.DataFrame) -> pd.DataFrame:
+    """Fill gaps in the new raw rows with the values already stored for the same hour.
+
+    OpenWeather and AQICN only report the current hour, so when a later run fetches that hour
+    again (from Open-Meteo only) it must not erase their readings.
+    """
+    if stored.empty:
+        return raw_new
+    old = conform_raw(stored).drop_duplicates("ts", keep="last").set_index("ts")
+    new = raw_new.set_index("ts")
+    return new.fillna(old.reindex(new.index)).reset_index()
+
+
 def run(now: pd.Timestamp | None = None, raw_override: pd.DataFrame | None = None) -> pd.DataFrame:
     store = get_store()
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None).floor("h")
@@ -72,6 +85,7 @@ def run(now: pd.Timestamp | None = None, raw_override: pd.DataFrame | None = Non
              len(raw_new), raw_new["ts"].min() if len(raw_new) else now, now, n_src)
     if C.STORE_RAW:   # raw table = EDA / source cross-checks only; it must never stop the feature rows
         try:
+            raw_new = keep_stored(raw_new, store.read(C.FG_RAW))
             store.append(C.FG_RAW, raw_new, retries=1)
         except Exception as exc:
             log.error("Could not store raw observations (continuing with features): %s", str(exc)[:200])
