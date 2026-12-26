@@ -41,8 +41,10 @@ def data_drift(feats: pd.DataFrame, refs: pd.DataFrame) -> list[dict]:
         if v not in live:
             continue
         score = psi(live[v].values.astype(float), json.loads(r["edges_json"]), json.loads(r["expected_json"]))
-        out.append({"metric_name": v, "drift_type": "data", "score": score, "threshold": C.PSI_THRESHOLD,
-                    "drifted": bool(score > C.PSI_THRESHOLD) if score == score else False})
+        limit = r.get("threshold")          # learned from normal weeks of the same season
+        limit = float(limit) if pd.notna(limit) else C.PSI_THRESHOLD
+        out.append({"metric_name": v, "drift_type": "data", "score": score, "threshold": limit,
+                    "drifted": bool(score > limit) if score == score else False})
     return out
  
  
@@ -69,10 +71,46 @@ def model_drift(feats: pd.DataFrame, ledger: pd.DataFrame, model_metrics: pd.Dat
     return out
  
  
+ISSUE_TITLE = "Drift alert: AgentWeather"
+
+
+def open_issue(text: str, run_log: RunLog) -> str:
+    """Alert the team through a GitHub issue (GitHub e-mails the repository owner). One open issue is
+    reused, with at most one new comment a day, so repeated drift does not flood the inbox."""
+    api = f"https://api.github.com/repos/{C.GITHUB_REPOSITORY}/issues"
+    head = {"Authorization": f"Bearer {C.GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
+    try:
+        r = requests.get(api, headers=head, params={"state": "open", "per_page": 100}, timeout=20)
+        r.raise_for_status()
+        old = next((i for i in r.json() if i.get("title") == ISSUE_TITLE), None)
+        if old is None:
+            r = requests.post(api, headers=head, json={"title": ISSUE_TITLE, "body": text}, timeout=20)
+            done = "github_issue_opened"
+        elif pd.Timestamp(utcnow()) - pd.Timestamp(old["updated_at"]).tz_localize(None) < pd.Timedelta(hours=24):
+            return "github_issue_already_open"
+        else:
+            r = requests.post(f"{api}/{old['number']}/comments", headers=head, json={"body": text}, timeout=20)
+            done = "github_issue_updated"
+        r.raise_for_status()
+        return done
+    except Exception as exc:
+        run_log.failure("drift_agent", "notify", "github_issue_error", repr(exc))
+        return "github_issue_failed"
+
+
 def notify_team(text: str, run_log: RunLog) -> str:
-    if not C.ALERT_WEBHOOK_URL:
-        log.warning("DRIFT ALERT (no ALERT_WEBHOOK_URL set): %s", text)
+    sent = []
+    if C.GITHUB_TOKEN and C.GITHUB_REPOSITORY:
+        sent.append(open_issue(text, run_log))
+    if C.ALERT_WEBHOOK_URL:
+        sent.append(_webhook(text, run_log))
+    if not sent:
+        log.warning("DRIFT ALERT (no alert channel configured): %s", text)
         return "logged_only"
+    return ",".join(sent)
+
+
+def _webhook(text: str, run_log: RunLog) -> str:
     try:
         r = requests.post(C.ALERT_WEBHOOK_URL, json={"content": text, "text": text}, timeout=15)
         return "webhook_sent" if r.status_code < 300 else f"webhook_http_{r.status_code}"
