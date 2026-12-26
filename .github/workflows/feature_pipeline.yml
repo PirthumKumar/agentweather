@@ -21,7 +21,7 @@ env:
   CITY_LON: ${{ vars.CITY_LON || '67.0104' }}
   LOCAL_UTC_OFFSET_HOURS: ${{ vars.LOCAL_UTC_OFFSET_HOURS || '5' }}
   REPORT_HOUR_UTC: ${{ vars.REPORT_HOUR_UTC || '1' }}
-  AQICN_STATION: ${{ vars.AQICN_STATION || '@11790' }}
+  AQICN_STATION: ${{ vars.AQICN_STATION || 'A401143' }}
   GROQ_MODEL: ${{ vars.GROQ_MODEL || '' }}
   GROQ_FALLBACK_MODEL: ${{ vars.GROQ_FALLBACK_MODEL || '' }}
   # --- drift settings (change temporarily to demo drift)
@@ -29,7 +29,7 @@ env:
   FG_VERSION: ${{ vars.FG_VERSION || '1' }}
   FG_TIME_TRAVEL: ${{ vars.FG_TIME_TRAVEL || 'HUDI' }}
   MODEL_DRIFT_RATIO: ${{ vars.MODEL_DRIFT_RATIO || '1.5' }}
-  RETRAIN_COOLDOWN_HOURS: ${{ vars.RETRAIN_COOLDOWN_HOURS || '12' }}
+  RETRAIN_COOLDOWN_HOURS: ${{ vars.RETRAIN_COOLDOWN_HOURS || '24' }}
  
 jobs:
   ingest:
@@ -50,6 +50,7 @@ jobs:
     permissions:
       contents: read
       actions: write                   # lets the Drift Agent dispatch the training workflow
+      issues: write                    # lets the Drift Agent alert the team with an issue
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_REPOSITORY: ${{ github.repository }}
