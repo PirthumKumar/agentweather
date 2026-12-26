@@ -96,3 +96,12 @@ def test_drift_agent_flags_and_logs(backfilled, monkeypatch):
     rl.flush()
     log = store.read(C.FG_DRIFT)
     assert {"metric_name", "drift_type", "score", "threshold", "action_taken"} <= set(log.columns)
+
+
+def test_drift_limit_learns_normal_week_to_week_variation():
+    from agentweather.training.train import normal_limit
+    rng = np.random.default_rng(1)
+    steady = rng.normal(0, 1, 24 * 7 * 12)
+    jumpy = steady + np.repeat(rng.normal(0, 2, 12), 24 * 7)     # every week has its own level
+    assert normal_limit(steady) == C.PSI_THRESHOLD
+    assert normal_limit(jumpy) > 1
