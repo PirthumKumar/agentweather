@@ -1,0 +1,29 @@
+name: agent report (manual)
+
+# Computes the agent performance numbers from the logs and saves them into docs/.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MONGODB_URI: ${{ secrets.MONGODB_URI }}
+      FG_VERSION: ${{ vars.FG_VERSION || '1' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.11", cache: pip }
+      - run: pip install -r requirements.txt
+      - run: python scripts/agent_report.py
+      - name: Save the numbers
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/agent_performance.md
+          git commit -m "docs: refresh agent performance numbers" || echo "no change"
+          git push
