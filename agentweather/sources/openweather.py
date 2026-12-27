@@ -64,7 +64,7 @@ def fetch_air_history(start: datetime, end: datetime) -> pd.DataFrame:
             "start": int(cur.replace(tzinfo=timezone.utc).timestamp()),
             "end": int(nxt.replace(tzinfo=timezone.utc).timestamp()),
         }
-        j = get_json(f"{BASE}/air_pollution/history", p)
+        j = get_json(f"{BASE}/air_pollution/history", p, retries=2, timeout=60)
         if j and j.get("list"):
             frames.append(
                 pd.DataFrame(
