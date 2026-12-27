@@ -23,11 +23,9 @@
 14. How to run
 
 ## 1. Summary
-
 AgentWeather forecasts the weather and air quality of Karachi **24 hours ahead**. It collects data every hour, trains and compares several models, and uses four software agents to make the forecast, raise alerts, write a news-style report and watch for drift.
 
 | Requirement | How it is met |
-|---|---|
 | Data from OpenWeather and AQICN | Both, plus Open-Meteo for history |
 | Feature pipeline, run hourly | GitHub Actions |
 | Historical backfill | 2 years, 17,602 hourly rows |
