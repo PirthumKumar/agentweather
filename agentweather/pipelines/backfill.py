@@ -21,6 +21,7 @@ import pandas as pd
 from .. import config as C
 from ..features.engineering import BASE_COLS, build_feature_table
 from ..features.fusion import conform_raw, fuse
+from .feature_pipeline import keep_stored
 from ..sources import openmeteo, openweather
 from ..storage import get_store
 
@@ -61,6 +62,31 @@ def _fetch_all_raw(start, end) -> pd.DataFrame:
     return raw
 
 
+def restore_air_history(days: int = 730) -> int:
+    """Put OpenWeather air-pollution history back into the stored raw rows.
+
+    Only empty values are filled, and only the raw table is written: features and models stay as
+    they are. OpenWeather keeps this history free; AQICN and OpenWeather weather history are not.
+    """
+    store = get_store()
+    stored = store.read(C.FG_RAW)
+    if stored.empty:
+        raise RuntimeError("The raw table is empty - run the normal backfill first")
+    stored = conform_raw(stored)
+    end = datetime.now(timezone.utc)
+    ow = openweather.fetch_air_history(end - timedelta(days=days), end)
+    if ow.empty:
+        raise RuntimeError("OpenWeather returned no air history - check OPENWEATHER_API_KEY")
+    cols = ["ow_pm25", "ow_pm10", "ow_aqi"]
+    old = stored.set_index("ts")
+    new = old.fillna(ow.set_index("ts")[cols].reindex(old.index))
+    changed = new[(new[cols].notna() & old[cols].isna()).any(axis=1)]
+    store.append(C.FG_RAW, changed.reset_index())
+    log.info("Restored OpenWeather air values in %d hours (ow_pm25 now in %d of %d rows)",
+             len(changed), int(new["ow_pm25"].notna().sum()), len(new))
+    return len(changed)
+
+
 def run(days: int = 730, synthetic: bool = False) -> pd.DataFrame:
     store = get_store()
     end = datetime.now(timezone.utc).date()
@@ -78,6 +104,7 @@ def run(days: int = 730, synthetic: bool = False) -> pd.DataFrame:
     table["n_sources"] = table["ts"].map(dict(zip(base.ts, base.n_sources))).fillna(0).astype("int64")
 
     # Store EVERYTHING at once: one insert into raw, one insert into features.
+    raw = keep_stored(raw, store.read(C.FG_RAW))   # never erase live readings already saved
     store.append(C.FG_RAW, raw)
     store.append(C.FG_FEATURES, table)
     log.info("Backfilled %d rows: %s -> %s (%d rows with targets, %d forecast-only)", len(table),
@@ -90,5 +117,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=730)
     ap.add_argument("--synthetic", action="store_true")
+    ap.add_argument("--air-only", action="store_true", help="only restore OpenWeather air history")
     a = ap.parse_args()
-    run(a.days, a.synthetic)
+    if a.air_only:
+        restore_air_history(a.days)
+    else:
+        run(a.days, a.synthetic)
