@@ -18,19 +18,6 @@ The flow is simple:
 
 The code is in the agentweather folder, the dashboard is in dashboard/app.py, my data analysis is in notebooks/01_eda.ipynb and the scheduled jobs are in .github/workflows.
 
-### How the system fits together
-
-```mermaid
-flowchart LR
-    A[Open-Meteo, OpenWeather, AQICN] --> B[Hourly pipeline: clean and build features]
-    B --> C[(MongoDB Atlas)]
-    C --> D[Daily training: keep the best model]
-    D --> C
-    C --> E[Four agents: forecast, alert, report, drift]
-    E --> C
-    C --> F[Streamlit dashboard]
-```
-
 ### Architecture
 
 ~~~mermaid
