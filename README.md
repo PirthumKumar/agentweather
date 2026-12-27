@@ -31,6 +31,30 @@ flowchart LR
     C --> F[Streamlit dashboard]
 ```
 
+### Architecture
+
+~~~mermaid
+flowchart TD
+  API["Weather and pollution APIs<br/>OpenWeather, AQICN, Open-Meteo"] -->|raw data| FG["1. Feature generation<br/>hourly pipeline"]
+  FG -->|features| DB[("Feature store and model registry<br/>MongoDB Atlas")]
+  DB -->|features, targets| TR["2. Model training<br/>daily"]
+  TR -->|models| DB
+  subgraph AG["3. Agentic reasoning layer"]
+    FA["Forecast Agent"] -->|forecast| AA["Alert Agent"]
+    AA -->|forecast, alerts| RA["Weather Report Agent"]
+    DA["Drift Agent"]
+  end
+  DB -->|features, models| FA
+  FA -->|forecasts| DB
+  AA -->|alerts| DB
+  RA -->|report| DB
+  DB -->|features, forecast errors| DA
+  DA -.->|retrain trigger| TR
+  DB -->|forecasts, alerts, report| WEB["4. Web app<br/>Streamlit dashboard"]
+~~~
+
+Solid arrows show data and the dotted arrow is the retrain trigger. The dashboard reads the saved results from MongoDB, not directly from the agents. The report agent runs once a day or when there is a new alert.
+
 ### What I used
 
 - Python for all the code
