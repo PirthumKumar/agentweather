@@ -1,7 +1,8 @@
 ## AgentWeather: weather and air quality forecast for Karachi
 
 Dashboard: https://agentweather-7kwwx4degctw3yj2fuundl.streamlit.app/
-Github Repoo : 
+
+GitHub repo: https://github.com/PirthumKumar/agentweather
 
 ### What the project does
 
