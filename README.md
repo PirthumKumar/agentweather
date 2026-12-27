@@ -17,6 +17,19 @@ The flow is simple:
 
 The code is in the agentweather folder, the dashboard is in dashboard/app.py, my data analysis is in notebooks/01_eda.ipynb and the scheduled jobs are in .github/workflows.
 
+### What I used
+
+- Python for all the code
+- pandas and NumPy to work with the data
+- scikit-learn for Ridge and Random Forest, statsmodels for SARIMAX and PyTorch for the LSTM
+- SHAP and LIME to explain the predictions
+- MongoDB Atlas to store the data and the models
+- LangGraph to connect the four agents
+- Groq for the AI model that writes the messages
+- GitHub Actions and cron-job.org to run things automatically
+- Streamlit and Plotly for the dashboard
+- Git and GitHub for the code, and pytest for testing
+
 ### Data sources
 
 I use three sources.
@@ -108,21 +121,52 @@ Drift detection: at first it flagged drift in almost every run (49 of 66 checks 
 
 AI call failures: there were 10 calls, 6 worked and 4 failed with error 404. The reason was that Groq had removed the two Llama models I was using. I changed to openai/gpt-oss-20b with openai/gpt-oss-120b as a backup. All failures were saved in the log and the system kept working. A normal call takes less than half a second. One time the automatic search picked another model (allam-2-7b), so I should limit that list later.
 
-### Why I left Hopsworks
+### Why I changed from Hopsworks to MongoDB
 
-At the start I used Hopsworks, because my supervisor suggested it. Then I got an email that my free monthly budget of 10 dollars was finished and compute was frozen. After that my training failed again and again.
+At the start my project used Hopsworks, because my supervisor suggested it. Hopsworks was used for two things: the feature store (my data) and the model registry (my trained models).
 
-My supervisor agreed that I can use another good option, so I moved to MongoDB Atlas. The features are now saved in MongoDB collections and the models in GridFS. It is free up to 512 MB. It does not have all the feature store tools of Hopsworks, but my project does not need them. The old Hopsworks code is still there as an option.
+The problem started with the free plan. It has a monthly budget of 10 dollars. I got an email from Hopsworks saying that the budget was used up and compute was frozen until the next cycle, unless I paid for an upgrade. After this my training failed again and again. An hourly project like mine cannot stop and wait for next month, because every missed day means old models and missing data.
 
-### Other problems I faced
+I talked about this and my supervisor agreed that I can use another good option. I moved to MongoDB Atlas for these reasons:
 
-- AQICN stopped giving data because the old station was not working and my token was wrong. I made a new token and changed the station.
-- The OpenWeather key was not working, so I replaced it.
-- Every hourly run was deleting the older OpenWeather and AQICN values. I fixed it so the saved values are kept, and added tests for it.
-- The OpenWeather air history often timed out. I still do not know why. I could restore only 72 hours.
-- Old alerts stayed on the dashboard. Now only active alerts are shown.
-- Only the Random Forest was explained, even when another model was in use. Now the model in use is explained too.
-- Daily reports were saved with the wrong label, which I corrected.
+- The free tier has no monthly compute budget that can freeze my project. The limit is 512 MB of storage.
+- It can keep both my data and my model files, so I do not need a second service.
+- It is easy to connect from GitHub Actions and Streamlit with one connection string.
+
+What I changed during the move:
+
+1. I created a free cluster and a database called agentweather.
+2. I added new code for MongoDB in storage.py and registry.py. The rest of the project did not need big changes, because it already reads and writes through these two files.
+3. Each table that was a Hopsworks feature group is now a MongoDB collection. Every row has a unique key, so the same hour is never saved twice.
+4. The models are saved in GridFS. Only the last 3 versions of each are kept, to save space.
+5. I added the connection string as a secret (MONGODB_URI) in GitHub and Streamlit.
+6. I ran the backfill again to load the 2 years of history, then trained the models and ran the data analysis again on the new data.
+
+MongoDB is a normal database and not a real feature store. It does not give feature views or point-in-time joins. My project does not need them, because each row already has its features and its target together. The Hopsworks code is still in the project as an option.
+
+### Problems I faced and how I solved them
+
+Hours were missing from my data. GitHub's schedule is not exact, and it often started my hourly job late or skipped it. I connected a free timer from cron-job.org which starts the job every hour. My first test of the timer gave 401 Unauthorized, because the authorization with my GitHub token was not set correctly. After fixing that it worked. I also made every run look back 2 days, so a missed hour gets filled later.
+
+AQICN stopped giving data. The station I was using had stopped reporting and my token was not valid. I made a new token and changed to the University of Karachi station.
+
+OpenWeather did not work because of a key problem. I replaced the API key.
+
+The AI messages failed with error 404. Groq had removed the two Llama models I was using. I changed to newer models and added a backup, so if one model is removed the code tries another.
+
+Some data was being deleted without any error. OpenWeather and AQICN only give the current hour. When a later run saved the same hour again, their old values were replaced with empty ones. I changed the code to keep the saved values and added tests. The values that were already lost could not all be brought back.
+
+The OpenWeather air history kept timing out. I tried smaller parts and longer waiting time, and added a button to restore only this data. I got 72 hours back. I still do not know why the older dates fail.
+
+The drift agent gave too many alerts. It compared one week with a long period using one fixed limit, so almost every run looked like drift. Now it compares with the same season and learns a limit from normal weeks.
+
+The drift agent only wrote its alert in a log, so nobody would see it. Now it opens a GitHub issue.
+
+The dashboard was hard to understand and showed old alerts. I made new pages with a menu, added the forecast for the next 24 hours with dates, and now only active alerts are shown.
+
+Only the Random Forest was explained, even when another model was making the forecast. Now the model in use is explained too.
+
+Daily reports were saved with the wrong label. I corrected it.
 
 ### What I want to improve
 
