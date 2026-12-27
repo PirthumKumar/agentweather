@@ -1,4 +1,4 @@
-### AgentWeather: weather and air quality forecast for Karachi
+## AgentWeather: weather and air quality forecast for Karachi
 
 This is my project for the 10Pearls SHINE internship (Cohort 10, Data Science).
 Pirthum Kumar, December 2026
