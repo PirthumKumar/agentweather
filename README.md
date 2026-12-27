@@ -1,316 +1,140 @@
-# AgentWeather: 24-hour weather and air quality forecasting for Karachi
+### AgentWeather: weather and air quality forecast for Karachi
 
-**Project report**
+This is my project for the 10Pearls SHINE internship (Cohort 10, Data Science).
+Pirthum Kumar, December 2026
 
-- **Live dashboard:** https://agentweather-7kwwx4degctw3yj2fuundl.streamlit.app/
-- **Code:** https://github.com/PirthumKumar/agentweather
+Dashboard: https://agentweather-7kwwx4degctw3yj2fuundl.streamlit.app/
 
-## Contents
+### What the project does
 
-1. Summary
-2. Architecture
-3. Data sources
-4. Data pipeline and storage
-5. Missing values (imputation)
-6. Features and exploratory analysis
-7. Models and results
-8. The four agents
-9. Automation and dashboard
-10. Agent performance: alerts, drift, LLM failures
-11. Why I moved from Hopsworks to MongoDB
-12. Issues and fixes
-13. Limitations and future work
-14. How to run
+My project predicts the weather and air quality of Karachi 24 hours ahead. It collects new data every hour, trains a few different models and keeps the best one. After that, four agents work on the forecast: one makes it, one gives warnings, one writes a short weather report and one checks if the data or the model has changed too much.
 
-## 1. Summary
-AgentWeather forecasts the weather and air quality of Karachi **24 hours ahead**. It collects data every hour, trains and compares several models, and uses four software agents to make the forecast, raise alerts, write a news-style report and watch for drift.
+The flow is simple:
 
-| Requirement | How it is met |
-| Data from OpenWeather and AQICN | Both, plus Open-Meteo for history |
-| Feature pipeline, run hourly | GitHub Actions |
-| Historical backfill | 2 years, 17,602 hourly rows |
-| Models: statistical, classical ML, deep learning | SARIMAX, Ridge, Random Forest, LSTM |
-| Baseline and metrics | Naive 24-hour baseline; RMSE, MAE, R² |
-| Feature store and model registry | MongoDB Atlas (instead of Hopsworks, see section 11) |
-| Agents | Forecast, Alert, Report and Drift agents in one LangGraph graph |
-| LLM | Groq API, with fallback texts |
-| Explainability | SHAP, LIME and permutation importance |
-| Dashboard | Streamlit, 7 pages |
+1. Get data from the APIs
+2. Clean it, make features and save them in MongoDB
+3. Train the models once a day
+4. Run the agents every hour
+5. Show everything on a Streamlit dashboard
 
-## 2. Architecture
+The code is in the agentweather folder, the dashboard is in dashboard/app.py, my data analysis is in notebooks/01_eda.ipynb and the scheduled jobs are in .github/workflows.
 
-~~~mermaid
-flowchart LR
-  A[Open-Meteo, OpenWeather, AQICN] --> B[Hourly feature pipeline]
-  B --> C[(MongoDB Atlas)]
-  C --> D[Daily training]
-  D --> E[(Model registry)]
-  C --> F[Forecast agent]
-  E --> F
-  F --> G[Alert agent]
-  G -->|new alert or daily| H[Report agent]
-  G -->|otherwise| I[Drift agent]
-  H --> I
-  I -->|drift| D
-  C --> J[Streamlit dashboard]
-~~~
+### Data sources
 
-| Folder | Content |
-|---|---|
-| agentweather/sources | API clients |
-| agentweather/features | Data fusion, imputation, features |
-| agentweather/pipelines | Hourly pipeline, backfill, training, agent run |
-| agentweather/models, training | Models, training, explainability |
-| agentweather/agents | The four agents, alert rules, LLM client, logs |
-| dashboard | Streamlit app |
-| notebooks | EDA notebook |
-| tests | Automatic tests |
-| .github/workflows | Scheduled and manual jobs |
+I use three sources.
 
-## 3. Data sources
+Open-Meteo is my main source, because it is free and also gives old data. I needed 2 years of history for training, and the free plans of the other two could not give me that.
 
-| Source | What it gives | History | Use |
-|---|---|---|---|
-| Open-Meteo | Temperature, humidity, rain, wind, UV, US AQI, PM2.5 | Yes | Main model input, for training and live |
-| OpenWeather | Current weather and air pollution | Air pollution only | Backup and cross-check |
-| AQICN, station A401143 (University of Karachi) | Current AQI, PM2.5, PM10 | No | Backup and cross-check |
+OpenWeather gives the current weather and air pollution. AQICN gives the current air quality from the University of Karachi station (A401143). I use these two as a backup when Open-Meteo has no value, and I save all their raw values so I can compare them later.
 
-**How the sources are combined.** Open-Meteo is used first. OpenWeather and AQICN fill a value only when Open-Meteo has none. The reason: the models are trained on 2 years of Open-Meteo data, so live data should come from the same provider. Every raw value is also kept unchanged in the raw_observations table.
+For air quality I only use Open-Meteo and AQICN, because both use the US AQI scale. I left out the AQI from OpenWeather. When I compared 72 hours of its PM2.5 with Open-Meteo, they did not match (correlation only 0.06).
 
-**AQI definition.** The AQI target uses only Open-Meteo and AQICN, which both use the US AQI scale. The AQI derived from OpenWeather is left out: on 72 common hours its PM2.5 did not agree with Open-Meteo (correlation 0.06, median ratio 0.42).
+### Pipeline and storage
 
-## 4. Data pipeline and storage
+Every hour the pipeline reads the old data, fetches new data, fills the gaps, builds the features and saves them. It always asks for the last 2 days, so if one run is missed, the next run repairs it.
 
-**Hourly pipeline:** read stored history, fetch new data, combine sources, fill gaps, build features, then save. Each run asks Open-Meteo for the last 2 days (more if the gap is larger), so missed hours are repaired by the next run.
+For the history I ran a backfill for 730 days, which gave me 17,602 hourly rows. Everything is stored in MongoDB Atlas (free tier). Each row has its own ID, so running the backfill again updates the rows and does not make copies.
 
-**Backfill:** the same code is run over the past 730 days, in pieces of 31 days. The target is the value 24 hours later.
+### Missing values
 
-**Storage:** MongoDB Atlas (free M0 tier). Tables: raw_observations, weather_features, forecast_ledger, model_metrics, alerts_log, weather_reports, agent_call_log, failure_log, drift_log and others. Models are saved in GridFS, and the last 3 versions are kept.
+First I make sure there is one row for every hour. Small gaps (up to 6 hours) are filled by linear interpolation. For longer gaps I use the average of the same hour of the day, only from the past, so no future data goes into training. If something is still empty, I take the nearest value.
 
-**No duplicates:** every table uses its key (for example the hour) as the MongoDB ID. Running the backfill again updates the same rows. It does not add copies.
+Wind direction is filled using sine and cosine, because 350 and 10 degrees are close to each other and a normal average would give the opposite direction. Rows with filled values are not used for training.
 
-## 5. Missing values (imputation)
+### Features and what I found in the data
 
-1. Put the data on a strict hourly grid, so missing hours become empty rows.
-2. **Gaps up to 6 hours:** time-based linear interpolation.
-3. **Longer gaps:** the average of the same hour of the day, using **past data only** (no leakage from the future).
-4. Anything left: forward or backward fill.
+My features are the current values, hour, day and month, values from 3 and 24 hours ago, how fast the value is changing, and rolling averages.
 
-Wind direction is filled as sine and cosine, so the middle of 350° and 10° is 0°, not 180°. Rows built from filled values are **not used for training**. In the current feature table, 0 hours are marked as filled.
+From the analysis I learned these things:
 
-## 6. Features and exploratory analysis
+- Temperature and UV repeat almost the same every day, so just copying yesterday is already a good guess.
+- Air quality changes more, so there models can really help. The middle value of AQI is 84 and it goes up to 177.
+- It rains in only 7% of the hours. This is why rain is very hard to predict.
+- Only a few hours of weather data from OpenWeather and AQICN are saved so far, so I could not compare them properly.
 
-**Features:** current values, rain flag, wind sine and cosine, hour, day, month, weekend, lags (3 and 24 hours), changes (1 and 3 hours), rolling averages (6 and 24 hours) and 24-hour standard deviation.
+### Models
 
-Main findings from notebooks/01_eda.ipynb (17,602 rows, 24 December 2024 to 27 December 2026):
+I compared four models with a simple baseline. The baseline just says that tomorrow at this time will be the same as today.
 
-| Finding | Effect on the design |
-|---|---|
-| AQI: median 84, range 41 to 177 | Air quality is the main risk, so it has alerts |
-| Temperature repeats daily (correlation at 24 h: 0.97, UV: 0.98) | A naive baseline is strong for these, so every model is compared with it |
-| AQI repeats less (0.73 at 24 h) | More room for models to help |
-| Rain in only 7.1% of hours | Rain chance and rain amount are modelled separately, and rain is hard to predict |
-| Wind direction is circular | Modelled as sine and cosine |
-| Raw OpenWeather and AQICN weather history is very small (14 hours) | These sources cannot be fully compared yet |
+- SARIMAX, a statistical model
+- Ridge regression
+- Random Forest
+- LSTM, a deep learning model made with PyTorch
 
-## 7. Models and results
+There is a separate model for each target. The last 30 days are used for testing, with a small gap before them so the model cannot see the future. A new model replaces the old one only if its error (RMSE) is lower.
 
-### Model choices
+These are the best models from my training on 27 December:
 
-| Model | Family | Why |
-|---|---|---|
-| Naive 24h: same value as 24 hours before the forecast time | Baseline | The minimum a useful model must beat |
-| SARIMAX (order 1,0,1 with daily Fourier terms) | Statistical | Daily cycle without a very slow seasonal model |
-| Ridge regression | Classical ML | Fast, stable and easy to explain |
-| Random Forest (150 trees) | Classical ML | Learns non-linear effects |
-| LSTM (PyTorch, last 24 hours as input) | Deep learning | Learns patterns over time |
-
-### How models are compared
-
-- One separate model for each of 9 targets (AQI, temperature, rain amount, rain chance, humidity, UV, wind speed, wind direction sine and cosine).
-- Time-based split: the last 30 days are for validation. A gap before them stops future values leaking into training.
-- **Champion rule:** a new model replaces the saved one only if it has a lower RMSE on the same validation days.
-
-### Results (validation, training run of 27 December, Karachi time)
-
-| Target | Champion | RMSE | MAE | R² | Naive RMSE | Better than naive |
-|---|---|---|---|---|---|---|
-| AQI | Ridge | 19.96 | 15.30 | 0.43 | 25.24 | 21% |
-| Temperature (°C) | LSTM | 1.47 | 1.12 | 0.87 | 1.53 | 4% |
-| Humidity (%) | LSTM | 15.60 | 12.11 | 0.50 | 17.70 | 12% |
-| Rain amount (mm/h) | LSTM | 0.016 | 0.004 | -0.10 | 0.022 | 26% |
-| Rain chance | LSTM | 0.112 | 0.019 | -0.01 | 0.158 | 29% |
-| UV index | Random Forest | 0.19 | 0.07 | 0.99 | 0.21 | 8% |
-| Wind speed (m/s) | LSTM | 0.77 | 0.61 | 0.10 | 0.91 | 16% |
-| Wind direction, sine | LSTM | 0.63 | 0.53 | 0.21 | 0.81 | 22% |
-| Wind direction, cosine | LSTM | 0.43 | 0.31 | 0.48 | 0.53 | 19% |
-
-All models for AQI and temperature:
-
-| Model | AQI RMSE | AQI R² | Temperature RMSE | Temperature R² |
-|---|---|---|---|---|
-| Ridge | 19.96 | 0.43 | 1.51 | 0.86 |
-| Random Forest | 20.86 | 0.38 | 1.53 | 0.86 |
-| LSTM | 21.98 | 0.31 | 1.47 | 0.87 |
-| SARIMAX | 22.75 | 0.26 | 4.95 | -0.46 |
-| Naive 24h | 25.24 | 0.09 | 1.53 | 0.86 |
-
-Every model for every target is listed in docs/agent_performance.md. A champion can be slightly behind another model in one table (for example humidity), because the table shows the newly fitted models, while the champion rule compares them with the saved champion.
-
-**Honest reading:** AQI and wind gain the most from modelling. Temperature and UV gain little, because yesterday is already a good guess. Rain scores are weak: R² is below zero, so a lower RMSE than naive does not mean rain can be predicted well.
-
-### Explainability
-
-- **Permutation importance** for the model actually in use, for all targets.
-- **SHAP and LIME** for the champion when it is a tabular model, otherwise for the Random Forest.
-- Shown on the dashboard page "Why this forecast".
-
-## 8. The four agents
-
-All four run in one LangGraph graph with a shared state. If one agent fails, the others still run and the failure is logged.
-
-| Agent | Job |
-|---|---|
-| Forecast | Loads champion models, forecasts 24 hours ahead, saves every forecast in the ledger |
-| Alert | Fixed rules decide **whether** to alert. The LLM only writes the text for the public, sensitive groups and outdoor workers |
-| Weather report | Runs daily at 06:00 Karachi time and after a new alert |
-| Drift | Checks data drift and model drift, alerts the team, starts extra training |
-
-### Alert rules
-
-| Alert | Advisory | Warning | Danger |
-|---|---|---|---|
-| Air quality (AQI) | 101 | 151 | 201 |
-| Heat, feels like (°C) | 35 | 41 | 54 |
-| Cold (°C, at or below) | 5 | 0 | -10 |
-| Rain (mm/h) | 2.5 | 7.6 | 20 |
-| Rain chance | 60% | | |
-| Humidity, high | 90% | | |
-| Humidity, low (at or below) | 20% | 10% | |
-| UV index | 6 | 8 | 11 |
-| Wind (m/s) | 10.8 | 17.2 | 24.5 |
-
-**LLM safety:** the LLM is never needed for an alert to appear. If it fails, a fixed text is used. A model that returns "not found" makes the code ask Groq for another available model.
-
-## 9. Automation and dashboard
-
-| Workflow | When | What it does |
-|---|---|---|
-| hourly-ingestion-and-agents | Every hour | Feature pipeline, then the agents |
-| training | Daily at 01:30 Karachi time, and on drift | Trains, compares, promotes |
-| tests | Every push | Runs the automatic tests (46 test functions) |
-| backfill, eda, agent report, mongodb check | Manual | Maintenance and reports |
-
-GitHub's own schedule often ran late or skipped hours. I added a free external timer (cron-job.org) that starts the hourly workflow at minute 17. Its GitHub token expires on **25 March 2027** and must then be renewed. Secrets are stored in GitHub and Streamlit secrets, not in the code.
-
-**Dashboard pages:** Home, Next 24 hours, Weather report, Alerts and agents, Past data, Why this forecast, System health.
-
-## 10. Agent performance
-
-Numbers below were computed from the system's own logs on 27 December 2026 (full tables: docs/agent_performance.md). The logs cover only a few days, so these are **early results**. To refresh them, run the "agent report (manual)" workflow.
-
-### 10.1 Live forecast accuracy
-
-62 live forecasts per target whose hour has already passed:
-
-| Target | Model RMSE | Naive RMSE | Result |
-|---|---|---|---|
-| AQI | 6.12 | 7.25 | Better |
-| UV | 0.16 | 0.17 | Slightly better |
-| Wind speed | 1.03 | 1.14 | Better |
-| Temperature | 2.61 | 1.91 | Worse |
-| Humidity | 13.43 | 7.58 | Worse |
-| Wind direction (sine / cosine) | 0.83 / 0.35 | 0.54 / 0.23 | Worse |
-
-There was no rain in these hours, so rain cannot be judged. Live results for temperature, humidity and wind direction are weaker than the validation results. This needs watching with more data.
-
-### 10.2 Alert quality
-
-| Rule | Hours warned | Hours it happened | Correct | Precision | Recall |
+| Target | Best model | RMSE | MAE | R² | Baseline RMSE |
 |---|---|---|---|---|---|
-| Air quality | 3 | 0 | 0 | 0% | cannot be measured |
-| Very dry air | 0 | 7 | 0 | cannot be measured | 0% |
+| AQI | Ridge | 19.96 | 15.30 | 0.43 | 25.24 |
+| Temperature | LSTM | 1.47 | 1.12 | 0.87 | 1.53 |
+| Humidity | LSTM | 15.60 | 12.11 | 0.50 | 17.70 |
+| Rain amount | LSTM | 0.016 | 0.004 | -0.10 | 0.022 |
+| Rain chance | LSTM | 0.112 | 0.019 | -0.01 | 0.158 |
+| UV | Random Forest | 0.19 | 0.07 | 0.99 | 0.21 |
+| Wind speed | LSTM | 0.77 | 0.61 | 0.10 | 0.91 |
+| Wind direction (sine) | LSTM | 0.63 | 0.53 | 0.21 | 0.81 |
+| Wind direction (cosine) | LSTM | 0.43 | 0.31 | 0.48 | 0.53 |
 
-- **False alarms:** all 3 air quality warnings that could be checked were false (actual AQI stayed below 101).
-- **Missed hazard:** 7 hours of very dry air were not warned, which matches the weak live humidity forecast.
-- The sample is very small, so it shows where to look, not a final score.
-- Texts for new alerts: 1 written by the LLM, 1 by the fixed template.
-- Reports: 4 written (3 by the LLM, 1 by the template).
+The biggest improvement is in air quality and wind. Temperature is only a little better than the baseline. Rain is still weak: the error looks small only because most hours have no rain, and R² is below zero. The results of all models are in docs/agent_performance.md.
 
-### 10.3 Drift detection
+To explain the predictions I used permutation importance, SHAP and LIME. You can see them on the dashboard page called Why this forecast.
 
-- **Data drift:** compares the last 7 days with training data of the same season, using PSI. The limit is the value that 95% of normal weeks stay below, and at least 0.25.
-- **Model drift:** recent forecast error divided by validation error. Limit 1.5.
-- **Action:** logs the event, opens a GitHub issue "Drift alert: AgentWeather" (at most one comment a day), and can start training (at most once in 24 hours).
+### The agents
 
-| Variable | Data drift flagged | Model drift flagged |
-|---|---|---|
-| AQI | 49 of 66 checks | 0 of 62 |
-| Temperature | 49 of 66 | 23 of 62 |
-| Humidity | 49 of 66 | 0 of 62 |
-| UV | 49 of 66 | 0 of 62 |
-| Wind speed | 49 of 66 | 19 of 62 |
-| Rain amount | 0 of 66 | 0 of 62 |
+I built the four agents with LangGraph. If one of them fails, the others still run.
 
-**What I learned:** most data drift flags were false. The first version compared one week with a whole period using a fixed limit of 0.25, so it flagged almost every run. After the change to a same-season limit on 27 December, a checked run showed 1 drift event instead of 6 or 7. The table above includes the old runs. The first alerts were only written to the log, because no alert channel was set; GitHub issues are now used.
+- Forecast agent: loads the best models and predicts the next 24 hours.
+- Alert agent: checks fixed rules, for example AQI above 100, feels like temperature of 35 or more, or UV of 6 or more. The rules decide if there is an alert. The AI model (from Groq) only writes the message for the public, sensitive people and outdoor workers. If the AI fails, a ready text is used.
+- Report agent: writes a short weather report every morning at 6 and also when there is a new alert.
+- Drift agent: checks if new data looks different from the training data, or if the errors are growing. If yes, it opens a GitHub issue and can start a new training, but not more than once a day.
 
-### 10.4 LLM call failures
+### Automation and dashboard
 
-| Result | Count |
-|---|---|
-| Total calls | 10 |
-| Successful | 6 |
-| Failed (HTTP 404, model not found) | 4 |
+GitHub Actions runs the pipeline every hour, the training every night and the tests on every push.
 
-- **Cause:** Groq retired two Llama models (llama-3.1-8b-instant and llama-3.3-70b-versatile).
-- **Fix:** the default is now openai/gpt-oss-20b, with openai/gpt-oss-120b as fallback.
-- **Effect:** every failure was logged and handled by the next model or a template.
-- **Speed:** median 365 ms, 95th percentile 440 ms.
-- **Note:** during the fallback search one alert text was written by allam-2-7b, a model I did not choose. Limiting the search to a fixed list is a possible improvement.
+I had one problem here: GitHub often started the hourly job late or skipped it. So I added a free timer from cron-job.org which starts it at minute 17 of every hour. The GitHub token used by this timer expires on 25 March 2027. All API keys are kept in GitHub and Streamlit secrets.
 
-## 11. Why I moved from Hopsworks to MongoDB
+The dashboard has 7 pages: Home, Next 24 hours, Weather report, Alerts and agents, Past data, Why this forecast and System health.
 
-The project first used **Hopsworks**, as my supervisor recommended. Hopsworks then emailed that the free monthly budget of 10 US dollars was used up and compute was **frozen** until the next cycle or a paid upgrade. After that, training failed again and again.
+### How well the agents worked
 
-My supervisor agreed that I could switch to a good alternative, and I chose **MongoDB Atlas**:
+I took these numbers from my own logs on 27 December. The system has only been running for a few days, so they are early results.
 
-| Need | Hopsworks | Replacement |
-|---|---|---|
-| Feature store | Feature groups | MongoDB collections with a unique key |
-| Model registry | Model registry | GridFS plus a model_registry collection |
-| Cost | Monthly compute budget | Free M0 tier, 512 MB |
+Live forecasts (62 hours): my models were better than the baseline for air quality (6.12 against 7.25), UV (0.16 against 0.17) and wind speed (1.03 against 1.14). They were worse for temperature (2.61 against 1.91), humidity (13.43 against 7.58) and wind direction. It did not rain in these hours, so I could not check rain.
 
-MongoDB is a database, not a full feature store: it has no built-in feature views or point-in-time joins. This project does not need them, because every row already holds its features and target. The Hopsworks code is still in the project as an optional backend.
+Alert quality: this is not good yet. The 3 air quality warnings that I could check were all false, because the real AQI stayed below 101. There were also 7 hours of very dry air which got no warning. It is a very small sample, but it shows that humidity needs work. Of the two new alert messages, one was written by the AI and one by the ready text.
 
-## 12. Issues and fixes
+Drift detection: at first it flagged drift in almost every run (49 of 66 checks for temperature), which was mostly false. I was comparing one week with a long period using a fixed limit. I changed it to compare with the same season, and after that a run showed only 1 drift event instead of 6 or 7. Model drift was found for temperature (23 of 62 checks) and wind speed (19 of 62).
 
-| Issue | Cause | Fix |
-|---|---|---|
-| Training failed repeatedly | Hopsworks frozen | Moved to MongoDB Atlas |
-| Hours missing | GitHub schedule delayed or skipped runs | External hourly timer, and each run repairs gaps |
-| AQICN gave no data | Old station stopped reporting, invalid token | New token, station A401143 |
-| OpenWeather failed | Key problem | New API key |
-| LLM calls returned 404 | Models retired | New models and automatic fallback |
-| Older OpenWeather and AQICN values disappeared | Each run overwrote the same hour | Stored values are kept when new ones are empty, with tests |
-| OpenWeather air history timed out | Slow API, cause not known | Smaller pieces and a manual restore option; only 72 hours restored so far |
-| Drift flagged almost every run | Fixed limit too strict | Same-season learned limit |
-| Old alerts stayed on the dashboard | All alerts were listed | Only active alerts are shown |
-| Explanations did not match the model in use | Only Random Forest was explained | Permutation importance for every champion |
-| Daily reports had the wrong trigger label | Label set in the routing step was not kept | Label is now set in the report step |
+AI call failures: there were 10 calls, 6 worked and 4 failed with error 404. The reason was that Groq had removed the two Llama models I was using. I changed to openai/gpt-oss-20b with openai/gpt-oss-120b as a backup. All failures were saved in the log and the system kept working. A normal call takes less than half a second. One time the automatic search picked another model (allam-2-7b), so I should limit that list later.
 
-## 13. Limitations and future work
+### Why I left Hopsworks
 
-- Rain forecasts are weak, because rain is rare. A rain classifier with class weights could help.
-- Models depend mostly on Open-Meteo, which is model-based data, not station measurements. So accuracy is measured against it.
-- OpenWeather and AQICN history is still too small to compare the sources.
-- Agent performance covers only a few days. It should be measured again after some weeks.
-- Humidity and wind direction need better live accuracy.
+At the start I used Hopsworks, because my supervisor suggested it. Then I got an email that my free monthly budget of 10 dollars was finished and compute was frozen. After that my training failed again and again.
 
-## 14. How to run
+My supervisor agreed that I can use another good option, so I moved to MongoDB Atlas. The features are now saved in MongoDB collections and the models in GridFS. It is free up to 512 MB. It does not have all the feature store tools of Hopsworks, but my project does not need them. The old Hopsworks code is still there as an option.
+
+### Other problems I faced
+
+- AQICN stopped giving data because the old station was not working and my token was wrong. I made a new token and changed the station.
+- The OpenWeather key was not working, so I replaced it.
+- Every hourly run was deleting the older OpenWeather and AQICN values. I fixed it so the saved values are kept, and added tests for it.
+- The OpenWeather air history often timed out. I still do not know why. I could restore only 72 hours.
+- Old alerts stayed on the dashboard. Now only active alerts are shown.
+- Only the Random Forest was explained, even when another model was in use. Now the model in use is explained too.
+- Daily reports were saved with the wrong label, which I corrected.
+
+### What I want to improve
+
+Rain prediction needs the most work, maybe with a separate classifier. Humidity and wind direction should be better on live data. Open-Meteo values come from a weather model and not from a real station, so I would like to use more station data. I also want to check the agent results again after a few weeks.
+
+### How to run it
 
 ~~~bash
 pip install -r requirements-pipeline.txt
-cp .env_example .env          # then add your own keys
+cp .env_example .env
 python -m agentweather.pipelines.backfill --days 730
 python -m agentweather.pipelines.training_pipeline
 python -m agentweather.pipelines.feature_pipeline
@@ -319,6 +143,4 @@ streamlit run dashboard/app.py
 pytest -q
 ~~~
 
-Secrets needed: MONGODB_URI, OPENWEATHER_API_KEY, AQICN_TOKEN, GROQ_API_KEY. Never commit the .env file.
-
-**Extra work beyond the requirements:** Open-Meteo as a third source, external hourly timer, automatic tests, data quality and source comparison checks, System health page, permutation importance, automatic LLM model search, air history restore, and the agent performance report script.
+Put your own keys in the .env file first: MONGODB_URI, OPENWEATHER_API_KEY, AQICN_TOKEN and GROQ_API_KEY. Do not commit this file.
