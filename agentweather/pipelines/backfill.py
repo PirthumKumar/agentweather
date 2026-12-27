@@ -62,29 +62,44 @@ def _fetch_all_raw(start, end) -> pd.DataFrame:
     return raw
 
 
-def restore_air_history(days: int = 730) -> int:
+def restore_air_history(days: int = 730, step: int = 3, give_up: int = 5) -> int:
     """Put OpenWeather air-pollution history back into the stored raw rows.
 
     Only empty values are filled, and only the raw table is written: features and models stay as
     they are. OpenWeather keeps this history free; AQICN and OpenWeather weather history are not.
+
+    The endpoint often times out, so it is read `step` days at a time, newest first, and every
+    piece is saved at once. A later run asks only for the hours that are still empty.
     """
     store = get_store()
     stored = store.read(C.FG_RAW)
     if stored.empty:
         raise RuntimeError("The raw table is empty - run the normal backfill first")
-    stored = conform_raw(stored)
-    end = datetime.now(timezone.utc)
-    ow = openweather.fetch_air_history(end - timedelta(days=days), end)
-    if ow.empty:
-        raise RuntimeError("OpenWeather returned no air history - check OPENWEATHER_API_KEY")
+    rows = conform_raw(stored).set_index("ts")
     cols = ["ow_pm25", "ow_pm10", "ow_aqi"]
-    old = stored.set_index("ts")
-    new = old.fillna(ow.set_index("ts")[cols].reindex(old.index))
-    changed = new[(new[cols].notna() & old[cols].isna()).any(axis=1)]
-    store.append(C.FG_RAW, changed.reset_index())
-    log.info("Restored OpenWeather air values in %d hours (ow_pm25 now in %d of %d rows)",
-             len(changed), int(new["ow_pm25"].notna().sum()), len(new))
-    return len(changed)
+    end = datetime.now(timezone.utc).replace(tzinfo=None)
+    first = end - timedelta(days=days)
+    total = failed_in_a_row = 0
+    while end > first and failed_in_a_row < give_up:
+        start = max(first, end - timedelta(days=step))
+        part = rows[(rows.index >= start) & (rows.index <= end)]
+        if part["ow_pm25"].isna().any():
+            ow = openweather.fetch_air_history(start, end)
+            if ow.empty:
+                failed_in_a_row += 1
+                log.warning("No OpenWeather history for %s -> %s", start.date(), end.date())
+            else:
+                failed_in_a_row = 0
+                new = part.fillna(ow.set_index("ts")[cols].reindex(part.index))
+                changed = new[(new[cols].notna() & part[cols].isna()).any(axis=1)]
+                store.append(C.FG_RAW, changed.reset_index())
+                total += len(changed)
+                log.info("Restored %d hours for %s -> %s", len(changed), start.date(), end.date())
+        end = start
+    log.info("Restored OpenWeather air values in %d hours in total", total)
+    if not total and failed_in_a_row:
+        raise RuntimeError("OpenWeather returned no air history - try again later")
+    return total
 
 
 def run(days: int = 730, synthetic: bool = False) -> pd.DataFrame:
