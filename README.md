@@ -1,6 +1,6 @@
 # AgentWeather: 24-hour weather and air quality forecasting for Karachi
 
-**Project report** | 10Pearls SHINE internship, Cohort 10, Data Science | Pirthum Kumar | 27 December 2026
+**Project report**
 
 - **Live dashboard:** https://agentweather-7kwwx4degctw3yj2fuundl.streamlit.app/
 - **Code:** https://github.com/PirthumKumar/agentweather
