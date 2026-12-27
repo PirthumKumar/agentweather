@@ -15,8 +15,8 @@ log = logging.getLogger(__name__)
 BASE = "https://api.openweathermap.org/data/2.5"
 
 # One history request per chunk - the free endpoint can time out on a multi-year
-# range. Override with the OW_HISTORY_CHUNK_DAYS env var.
-HISTORY_CHUNK_DAYS = int(os.getenv("OW_HISTORY_CHUNK_DAYS", "30"))
+# range (30-day requests timed out). Override with the OW_HISTORY_CHUNK_DAYS env var.
+HISTORY_CHUNK_DAYS = int(os.getenv("OW_HISTORY_CHUNK_DAYS", "5"))
 
 
 def _utc_naive(dt: datetime) -> datetime:
