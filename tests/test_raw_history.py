@@ -30,7 +30,7 @@ def test_air_history_fills_only_empty_values(monkeypatch):
     history = pd.DataFrame({"ts": hours, "ow_pm25": [1.0, 2.0], "ow_pm10": [3.0, 4.0], "ow_aqi": [5.0, 6.0]})
     monkeypatch.setattr(backfill, "get_store", lambda: Store())
     monkeypatch.setattr(backfill.openweather, "fetch_air_history", lambda start, end: history)
-    backfill.restore_air_history(days=1)
+    backfill.restore_air_history(days=730)
     out = saved[C.FG_RAW]
     assert out.loc[hours[0], "ow_pm25"] == 7.0      # a saved reading is never replaced
     assert out.loc[hours[1], "ow_pm25"] == 2.0
