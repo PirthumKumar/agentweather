@@ -18,6 +18,19 @@ The flow is simple:
 
 The code is in the agentweather folder, the dashboard is in dashboard/app.py, my data analysis is in notebooks/01_eda.ipynb and the scheduled jobs are in .github/workflows.
 
+### How the system fits together
+
+```mermaid
+flowchart LR
+    A[Open-Meteo, OpenWeather, AQICN] --> B[Hourly pipeline: clean and build features]
+    B --> C[(MongoDB Atlas)]
+    C --> D[Daily training: keep the best model]
+    D --> C
+    C --> E[Four agents: forecast, alert, report, drift]
+    E --> C
+    C --> F[Streamlit dashboard]
+```
+
 ### What I used
 
 - Python for all the code
@@ -52,6 +65,76 @@ For the history I ran a backfill for 730 days, which gave me 17,602 hourly rows.
 First I make sure there is one row for every hour. Small gaps (up to 6 hours) are filled by linear interpolation. For longer gaps I use the average of the same hour of the day, only from the past, so no future data goes into training. If something is still empty, I take the nearest value.
 
 Wind direction is filled using sine and cosine, because 350 and 10 degrees are close to each other and a normal average would give the opposite direction. Rows with filled values are not used for training.
+
+### Exploratory data analysis (EDA)
+
+EDA means studying the data before building models, to see what it looks like and what can be predicted. My full analysis is in [notebooks/01_eda.ipynb](notebooks/01_eda.ipynb). The numbers and charts below are from the run on 27 December: 17,602 hourly rows from 24 December 2024 to 27 December 2026.
+
+**Data quality.** Open-Meteo has a value for almost every hour. OpenWeather and AQICN weather values were saved for only 14 hours, and OpenWeather air pollution for 72 hours. In those 72 hours the PM2.5 of OpenWeather did not agree with Open-Meteo (correlation 0.06), so I do not mix them. No hour in this history needed filling.
+
+| Value | Average | Middle | Lowest | Highest |
+|---|---|---|---|---|
+| AQI | 89.3 | 84 | 41 | 177 |
+| Temperature (°C) | 26.6 | 27.5 | 8.4 | 41.2 |
+| Humidity (%) | 64.5 | 69 | 5 | 100 |
+| Rain (mm/h) | 0.03 | 0 | 0 | 16.5 |
+| UV index | 1.6 | 0 | 0 | 11.8 |
+| Wind speed (m/s) | 3.0 | 2.9 | 0.05 | 7.4 |
+
+#### How the values are spread
+
+![Histograms of the six values](docs/eda-1-distributions.jpg)
+
+Each chart shows how often each value happens. AQI is mostly between 60 and 100, with a long tail of bad hours. High humidity is common. Rain and UV are zero most of the time (UV is zero at night).
+
+#### Rain
+
+![Rain by hour and rain amount](docs/eda-2-rain.jpg)
+
+Only 7% of hours have rain, and most of that rain is light. It is most likely around 06:00 UTC, which is 11:00 in Karachi. This is why I predict the chance of rain and the amount separately.
+
+#### Daily pattern
+
+![Average value for each hour of the day](docs/eda-3-hour-of-day.jpg)
+
+The line is the average for each hour and the vertical bars show how much it varies. The hours are in UTC, so add 5 for Karachi. Temperature is highest and humidity lowest in the early afternoon, UV peaks around noon and wind in the afternoon. AQI is almost flat, with a small rise in the evening.
+
+#### Trend and daily season (STL)
+
+STL splits a series into a long-term trend, a repeating daily pattern (season) and what is left over.
+
+![STL decomposition of temperature](docs/eda-4-stl-temperature.jpg)
+
+For temperature the daily pattern is very strong (score 0.94 out of 1), and the trend shows summer and winter.
+
+![STL decomposition of AQI](docs/eda-5-stl-aqi.jpg)
+
+For AQI the daily pattern is weak (0.10). This makes air quality harder to guess from the clock alone.
+
+#### Similarity with earlier hours
+
+| Value | 1 hour before | 24 hours before | 1 week before |
+|---|---|---|---|
+| AQI | 0.99 | 0.73 | 0.30 |
+| Temperature | 0.98 | 0.97 | 0.90 |
+| Humidity | 0.98 | 0.84 | 0.61 |
+| Rain | 0.46 | 0.06 | 0.01 |
+| UV | 0.93 | 0.98 | 0.96 |
+| Wind speed | 0.94 | 0.69 | 0.44 |
+
+A number near 1 means the value is very similar to that earlier time. This is why "same as 24 hours ago" is my baseline. I also ran the ADF stationarity test: every value passed except temperature (p = 0.084).
+
+#### Which values move together
+
+![Correlation between the values](docs/eda-6-correlation.jpg)
+
+Red means two values rise together and blue means one rises while the other falls. AQI is lower when wind, temperature or humidity is higher. None of these links is very strong (the largest is 0.49).
+
+#### Wind direction
+
+![Wind direction frequency](docs/eda-7-wind-direction.jpg)
+
+The wind mostly comes from the west and south-west. Because 359° and 1° are almost the same direction, the models use the sine and cosine of the angle.
 
 ### Features and what I found in the data
 
@@ -109,6 +192,61 @@ GitHub Actions runs the pipeline every hour, the training every night and the te
 I had one problem here: GitHub often started the hourly job late or skipped it. So I added a free timer from cron-job.org which starts it at minute 17 of every hour. The GitHub token used by this timer expires on 25 March 2027. All API keys are kept in GitHub and Streamlit secrets.
 
 The dashboard has 7 pages: Home, Next 24 hours, Weather report, Alerts and agents, Past data, Why this forecast and System health.
+
+### The dashboard, page by page
+
+The menu on the left opens the pages. All times are Karachi time. The **Refresh data** button reloads the data, and a warning appears if the data is more than 3 hours old. The screenshots were taken on 27 December, so the live values will be different.
+
+#### 1. Home
+
+![1. Home page](docs/dashboard-1-home.jpg)
+
+- **Right now:** latest AQI, temperature (with "feels like"), rain, humidity, UV and wind.
+- **The next 24 hours in short:** health advice for the worst AQI, then the highest AQI, warmest and coolest time, chance of rain, highest UV and strongest wind.
+- **Every 3 hours** (lower on the page): one card for every third hour. The card colour shows the air quality.
+
+#### 2. Next 24 hours
+
+![2. Next 24 hours page](docs/dashboard-2-next-24-hours.jpg)
+
+A chart for the value you choose. The grey line is what already happened and the blue line is the forecast. Below it is an hour-by-hour table and a box that explains the AQI colours (0-50 good, 51-100 moderate, 101-150 unhealthy for sensitive groups, 151-200 unhealthy, 201-300 very unhealthy, above 300 hazardous).
+
+#### 3. Weather report
+
+![3. Weather report page](docs/dashboard-3-weather-report.jpg)
+
+The newest short report written by the report agent. It describes the forecast about 24 hours ahead. Under it you can see when it was written and whether the AI model or the ready text wrote it.
+
+#### 4. Alerts and agents
+
+![4. Alerts and agents page](docs/dashboard-4-alerts-agents.jpg)
+
+- **Latest alerts:** only active alerts, with a message for everyone, for sensitive people and for outdoor workers. **Alert history** keeps the old ones.
+- **What the agents did:** a log of each agent's recent actions.
+- **AI model calls** and **Failed calls:** number of calls, success rate, answer time, and how each failure was handled.
+
+#### 5. Past data
+
+![5. Past data page](docs/dashboard-5-past-data.jpg)
+
+Choose a value to see its daily average over two years, its average for each hour of the day and how often each value happens. **More analysis** adds similarity with earlier hours, correlation, filled values, summary numbers, rain by month and a wind direction chart.
+
+#### 6. Why this forecast
+
+![6. Why this forecast page](docs/dashboard-6-why-this-forecast.jpg)
+
+- **Model in use:** permutation importance. It mixes up one input at a time and measures how much the error grows. A longer bar means the model needs that input more.
+- **SHAP:** which inputs matter most over many forecasts.
+- **LIME:** what pushed one example forecast up or down.
+
+SHAP and LIME explain the model in use when it is Ridge or Random Forest. Otherwise they explain the Random Forest.
+
+#### 7. System health
+
+![7. System health page](docs/dashboard-7-system-health.jpg)
+
+- **How good are the models?** the model in use for each value, its error (RMSE, lower is better) and how much better it is than the simple guess.
+- **Has the data changed?** a warning when new data or errors are different from what the model learned (drift), with scores and history.
 
 ### How well the agents worked
 
@@ -172,6 +310,22 @@ Daily reports were saved with the wrong label. I corrected it.
 ### What I want to improve
 
 Rain prediction needs the most work, maybe with a separate classifier. Humidity and wind direction should be better on live data. Open-Meteo values come from a weather model and not from a real station, so I would like to use more station data. I also want to check the agent results again after a few weeks.
+
+### Project structure
+
+| Folder or file | What is inside |
+|---|---|
+| agentweather/sources | Code that calls the weather and air-quality APIs |
+| agentweather/features | Cleaning, combining sources and building features |
+| agentweather/models, agentweather/training | The four models, training and explanations |
+| agentweather/agents | The four agents and the alert rules |
+| agentweather/pipelines | Backfill, hourly, training and agent runs |
+| dashboard/app.py | The Streamlit dashboard |
+| notebooks/01_eda.ipynb | Data analysis |
+| scripts | Setup checks and the agent performance report |
+| tests | pytest tests |
+| .github/workflows | Scheduled and manual jobs |
+| docs | Agent results and screenshots |
 
 ### How to run it
 
