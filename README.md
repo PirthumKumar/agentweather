@@ -6,7 +6,7 @@ This README is a short overview of my project. The full details are in my projec
 
 ### What the project does
 
-My project predicts the weather and air quality of Karachi 24 hours ahead. It collects new data every hour, trains a few models every day and keeps the best one. Four agents then make the forecast, give warnings, write a short weather report and watch for drift. The results are shown on a Streamlit dashboard.
+My project predicts the weather and air quality of Karachi 24 hours ahead. It collects new data every hour, trains a few models every day and keeps the best one. Four agents then make the forecast, give warnings, write a short weather report and watch for drift. The warnings and the report cover all of the next 24 hours. The results are shown on a Streamlit dashboard.
 
 ![Dashboard home page](docs/dashboard-1-home.jpg)
 
