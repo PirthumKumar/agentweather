@@ -113,5 +113,24 @@ def evaluate(forecast: dict) -> list[dict]:
     return hits
  
  
+def evaluate_outlook(outlook: list[dict]) -> list[dict]:
+    """Apply the rules to every forecast hour -> one hit per rule, for its worst hour.
+
+    `outlook` is a list of forecast dicts that also carry `target_ts`. Each hit gets `peak_ts`
+    (the worst hour) and `hours` (every hour in which the rule fires).
+    """
+    worst: dict[str, dict] = {}
+    hours: dict[str, list] = {}
+    for f in outlook:
+        for h in evaluate(f):
+            rid = h["rule_id"]
+            hours.setdefault(rid, []).append(f["target_ts"])
+            best = worst.get(rid)
+            sign = -1 if RULES[rid][1] == "le" else 1
+            if best is None or (RANK[h["alert_level"]], sign * h["value"]) > (RANK[best["alert_level"]], sign * best["value"]):
+                worst[rid] = {**h, "peak_ts": f["target_ts"]}
+    return [{**worst[rid], "hours": hours[rid]} for rid in RULES if rid in worst]
+
+
 def template_text(rule_id: str, audience: str, value: float) -> str:
     return TEMPLATES[rule_id][audience].format(v=value)
