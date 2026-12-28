@@ -105,3 +105,18 @@ def test_drift_limit_learns_normal_week_to_week_variation():
     jumpy = steady + np.repeat(rng.normal(0, 2, 12), 24 * 7)     # every week has its own level
     assert normal_limit(steady) == C.PSI_THRESHOLD
     assert normal_limit(jumpy) > 1
+
+
+def test_alerts_cover_every_hour_of_the_outlook(env):
+    """A hazard in any of the next 24 hours must alert, not only one 24 hours ahead."""
+    start = pd.Timestamp("2026-11-16 12:00")
+    outlook = [{**CALM, "target_ts": start + pd.Timedelta(hours=h)} for h in range(24)]
+    outlook[3] = {**outlook[3], "aqi": 104}
+    outlook[5] = {**outlook[5], "aqi": 160}
+    rl = RunLog(get_store())
+    out = alert_agent.run(CALM, outlook[-1]["target_ts"], {}, LLMClient(rl), rl, outlook)
+    (alert,) = out["alerts"]
+    assert alert["rule_id"] == "aqi" and alert["alert_level"] == "warning" and alert["value"] == 160
+    assert alert["target_ts"] == outlook[5]["target_ts"] and len(json.loads(alert["warned_hours"])) == 2
+    report = report_agent.run(CALM, out["alerts"], outlook[-1]["target_ts"], "new_alert", LLMClient(rl), rl, outlook)
+    assert "highest AQI is 160" in report["report"]
