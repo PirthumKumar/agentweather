@@ -29,12 +29,27 @@ TARGET_COLS = [f"target_{m}" for m in C.METRICS]
  
  
 # --------------------------------------------------------------------------- imputation
+MAX_INTERP_HOURS = 6
+
+
+def _fill_short_gaps(s: pd.Series) -> pd.Series:
+    """Linear interpolation for gaps of at most MAX_INTERP_HOURS; longer gaps stay empty.
+
+    `interpolate(limit=6)` alone would fill the FIRST 6 hours of a longer gap, so the length of
+    each gap is checked here.
+    """
+    missing = s.isna()
+    gap_length = missing.groupby((~missing).cumsum()).transform("sum")
+    filled = s.interpolate(method="time", limit_area="inside")
+    return s.where(~(missing & (gap_length <= MAX_INTERP_HOURS)), filled)
+
+
 def impute(df: pd.DataFrame) -> pd.DataFrame:
     """df: columns ts + BASE_COLS (+ n_sources). Returns an hourly, gap-free frame.
  
     Documented strategy:
       1. re-index to a strict hourly grid (missing hours become NaN rows)
-      2. gaps <= 6 h  -> time-weighted linear interpolation (wind direction is interpolated
+      2. gaps <= 6 h  -> time-weighted linear interpolation (a longer gap is not partly interpolated) (wind direction is interpolated
          as sin/cos so 350 -> 10 degrees goes through 0, not 180)
       3. longer gaps  -> mean of the same hour-of-day over PAST data only (expanding mean)
       4. anything left -> forward/back fill
@@ -47,7 +62,7 @@ def impute(df: pd.DataFrame) -> pd.DataFrame:
     cols = CORE + ["wind_dir_sin", "wind_dir_cos"]
     d["n_imputed"] = d[cols[:6] + ["wind_dir_sin"]].isna().sum(axis=1)
     for c in cols:
-        d[c] = d[c].astype(float).interpolate(method="time", limit=6, limit_area="inside")
+        d[c] = _fill_short_gaps(d[c].astype(float))
         if d[c].isna().any():
             # expanding mean = only PAST observations of that hour-of-day (no future leakage)
             hod_mean = d.groupby(d.index.hour)[c].transform(lambda x: x.expanding().mean())
