@@ -230,6 +230,8 @@ if page == PAGES[3]:
     for rule_id, info in sorted(active.items(), key=lambda x: rules.RANK[x[1]["alert_level"]], reverse=True):
         level, text = info["alert_level"], info["messages"]
         with st.expander(f"{LEVEL_ICON[level]} {rules.RULES[rule_id][3]} ({level})", expanded=True):
+            if info.get("peak_ts"):
+                st.caption(f"Strongest around {when(info['peak_ts'])}")
             st.markdown(f"**Everyone:** {text['public']}")
             st.markdown(f"**Sensitive people:** {text['sensitive']}")
             st.markdown(f"**Outdoor workers:** {text['workers']}")
