@@ -89,6 +89,16 @@ def fill_outlook(store, registry, df: pd.DataFrame, run_log: RunLog) -> None:
             run_log.add(C.FG_LEDGER, **r)
 
 
+def next_day_outlook(store, run_log: RunLog, origin: pd.Timestamp) -> list[dict]:
+    """The newest forecast of each of the next 24 hours (the same values the dashboard shows)."""
+    ledger = pd.concat([store.read(C.FG_LEDGER), pd.DataFrame(run_log.buf[C.FG_LEDGER])], ignore_index=True)
+    ledger = ledger[(ledger.target_ts > origin) & (ledger.target_ts <= origin + pd.Timedelta(hours=C.HORIZON))]
+    ledger = ledger.sort_values("issued_at", kind="stable").drop_duplicates(["metric_name", "target_ts"], keep="last")
+    wide = ledger.pivot(index="target_ts", columns="metric_name", values="forecast_value").sort_index()
+    wide = wide.reindex(columns=C.METRICS).dropna()
+    return [{**to_forecast_dict(row), "target_ts": ts} for ts, row in wide.to_dict("index").items()]
+
+
 def run(store, registry, run_log: RunLog) -> dict:
     # Retry the read: the Feature Store read occasionally comes back short while its offline
     # table is being rewritten, and forecasting from a stale origin silently freezes the ledger
@@ -114,5 +124,6 @@ def run(store, registry, run_log: RunLog) -> dict:
     fill_outlook(store, registry, df, run_log)
     fc = to_forecast_dict(raw)
     return {"origin": origin, "target_ts": origin + pd.Timedelta(hours=C.HORIZON), "forecast": fc,
+            "outlook": next_day_outlook(store, run_log, origin),
             "raw_forecast": raw, "models_used": {m: u[0] for m, u in used.items()},
             "message": f"Forecast for {origin + pd.Timedelta(hours=C.HORIZON)} UTC issued from {origin} UTC{msg_extra}"}
