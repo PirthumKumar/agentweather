@@ -58,7 +58,11 @@ def alert_quality(alerts: pd.DataFrame, state: pd.DataFrame, feats: pd.DataFrame
     """Per rule, over the hours the Alert Agent checked and that have arrived: was the hazard there?"""
     if state.empty:
         return pd.DataFrame()
-    checked = {pd.to_datetime(json.loads(s).get("target_ts"), errors="coerce") for s in state.state_json}
+    checked = set()
+    for s in state.state_json:
+        saved = json.loads(s)      # older runs checked one hour only and saved just target_ts
+        checked |= {pd.to_datetime(t, errors="coerce")
+                    for t in saved.get("checked_hours") or [saved.get("target_ts")]}
     hours = sorted(checked & set(feats.index))
     happened = set()
     for ts in hours:
@@ -66,7 +70,11 @@ def alert_quality(alerts: pd.DataFrame, state: pd.DataFrame, feats: pd.DataFrame
         actual = {"aqi": r.aqi, "temp": r.temp, "precip_mm": r.precip_mm, "rain_prob": float(r.precip_mm >= 0.1),
                   "humidity": r.humidity, "uv": r.uv, "wind_speed": r.wind_speed}
         happened |= {(h["rule_id"], ts) for h in rules.evaluate(actual)}
-    warned = set() if alerts.empty else {(a.rule_id, a.target_ts) for a in alerts.itertuples() if a.target_ts in set(hours)}
+    warned = set()
+    for a in alerts.to_dict("records"):      # an hour counts as warned if any run warned about it
+        listed = a.get("warned_hours")
+        times = [pd.to_datetime(t) for t in json.loads(listed)] if isinstance(listed, str) else [a["target_ts"]]
+        warned |= {(a["rule_id"], t) for t in times if t in set(hours)}
     rows = []
     for rule in sorted({k for k, _ in warned | happened}):
         w = {t for k, t in warned if k == rule}
