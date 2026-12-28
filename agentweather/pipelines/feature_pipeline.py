@@ -59,6 +59,20 @@ def keep_stored(raw_new: pd.DataFrame, stored: pd.DataFrame) -> pd.DataFrame:
     return new.fillna(old.reindex(new.index)).reset_index()
 
 
+def keep_imputed_marks(table: pd.DataFrame, stored: pd.DataFrame, fetched: pd.Series) -> pd.DataFrame:
+    """Keep `n_imputed` of hours that were not fetched again in this run.
+
+    Stored values are already filled in, so recomputing the count from them gives 0 and the row
+    would be used for training as if it were real data.
+    """
+    if stored.empty or "n_imputed" not in stored:
+        return table
+    old = stored.drop_duplicates("ts", keep="last").set_index("ts")["n_imputed"]
+    previous = table["ts"].map(old).where(~table["ts"].isin(fetched))
+    table["n_imputed"] = previous.fillna(table["n_imputed"]).astype("int64")
+    return table
+
+
 def run(now: pd.Timestamp | None = None, raw_override: pd.DataFrame | None = None) -> pd.DataFrame:
     store = get_store()
     now = now or pd.Timestamp.now(tz="UTC").tz_localize(None).floor("h")
@@ -96,11 +110,13 @@ def run(now: pd.Timestamp | None = None, raw_override: pd.DataFrame | None = Non
         base = new_base
     else:
         hist = hist.sort_values("ts").tail(HISTORY_HOURS)
-        base = pd.concat([hist[["ts"] + BASE_COLS], new_base], ignore_index=True)
+        kept = ["ts"] + BASE_COLS + (["n_sources"] if "n_sources" in hist else [])
+        base = pd.concat([hist[kept], new_base], ignore_index=True)
         base = base.drop_duplicates("ts", keep="last")
     if new_base[BASE_COLS].isna().all(axis=1).iloc[-1]:
         log.error("ALL sources failed this hour - row will be imputed from history")
     table = build_feature_table(base)
+    table = keep_imputed_marks(table, hist, new_base["ts"])
     # Upsert every row this run created or refreshed: the gap-filled hours, the current row AND the
     # older rows whose 24h-ahead target just became known. Writing only the last 25 rows leaves the
     # skipped hours as permanent holes.
