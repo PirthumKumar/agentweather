@@ -5,6 +5,7 @@ from agentweather import config as C
 from agentweather.features.engineering import (BASE_COLS, FEATURE_COLS, TARGET_COLS, build_feature_table,
                                                impute, training_frame)
 from agentweather.features.fusion import fuse
+from agentweather.pipelines.feature_pipeline import keep_imputed_marks
 from agentweather.sources.aqi import pm25_to_aqi
 from agentweather.synthetic import make_raw
  
@@ -72,3 +73,27 @@ def test_training_frame_complete():
  
 def test_pm25_to_aqi_breakpoints():
     assert pm25_to_aqi(0) == 0 and pm25_to_aqi(9.0) == 50 and 100 < pm25_to_aqi(40) < 150
+
+
+def test_long_gap_is_not_partly_interpolated():
+    ts = pd.date_range("2026-01-01", periods=240, freq="h")
+    base = pd.DataFrame({"ts": ts, "aqi": 80.0, "temp": np.arange(240.0), "precip_mm": 0.0, "humidity": 50.0,
+                         "uv": 1.0, "wind_speed": 3.0, "wind_dir": 200.0})
+    base.loc[30:35, "temp"] = np.nan       # 6 h  -> interpolated
+    base.loc[100:111, "temp"] = np.nan     # 12 h -> same hour of earlier days, from its first hour on
+    out = impute(base)
+    assert np.allclose(out.temp.iloc[30:36], np.arange(30.0, 36.0))
+    assert out.temp.iloc[100] < 90         # linear filling would give 100
+
+
+def test_hourly_run_keeps_the_imputed_mark():
+    ts = pd.date_range("2026-01-01", periods=240, freq="h")
+    base = pd.DataFrame({"ts": ts, "aqi": 80.0, "temp": 25.0, "precip_mm": 0.0, "humidity": 50.0,
+                         "uv": 1.0, "wind_speed": 3.0, "wind_dir": 200.0})
+    gap = base.iloc[:200].copy()
+    gap.loc[180:182, BASE_COLS] = np.nan
+    stored = build_feature_table(gap)
+    new = base.iloc[200:]
+    later = build_feature_table(pd.concat([stored[["ts"] + BASE_COLS], new], ignore_index=True))
+    later = keep_imputed_marks(later, stored, new["ts"])
+    assert (later.n_imputed.iloc[180:183] > 0).all() and (later.n_imputed.iloc[200:] == 0).all()
