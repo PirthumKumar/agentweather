@@ -28,6 +28,7 @@ class AgentState(TypedDict, total=False):
     origin: Any
     target_ts: Any
     forecast: dict
+    outlook: list
     raw_forecast: dict
     models_used: dict
     alerts: list
@@ -64,7 +65,7 @@ def build_graph(store, registry, run_log: RunLog, llm: LLMClient):
         if "forecast" not in state:
             return {"new_alert": False, "alerts": [], "message": "skipped - no forecast"}
         prev = state.get("persisted", {}).get("active_alerts", {})
-        return alert_agent.run(state["forecast"], state["target_ts"], prev, llm, run_log)
+        return alert_agent.run(state["forecast"], state["target_ts"], prev, llm, run_log, state.get("outlook"))
  
     def route(state) -> str:
         if "forecast" not in state:
@@ -77,7 +78,8 @@ def build_graph(store, registry, run_log: RunLog, llm: LLMClient):
         # worked out here: a change made to the state inside the routing function is not kept
         last = state.get("persisted", {}).get("last_report_at")
         _, why = report_agent.should_run(pd.Timestamp(utcnow()), state.get("new_alert", False), last)
-        upd = report_agent.run(state["forecast"], state.get("alerts", []), state["target_ts"], why, llm, run_log)
+        upd = report_agent.run(state["forecast"], state.get("alerts", []), state["target_ts"], why, llm, run_log,
+                               state.get("outlook"))
         upd["last_report_at"] = utcnow().isoformat()
         return upd
  
@@ -112,6 +114,7 @@ def save_state(store, prev: dict, final: AgentState) -> None:
         "last_report_at": final.get("last_report_at", prev.get("last_report_at")),
         "last_retrain_trigger_at": final.get("last_retrain_trigger_at", prev.get("last_retrain_trigger_at")),
         "forecast": final.get("forecast"), "target_ts": str(final.get("target_ts")),
+        "checked_hours": [str(f["target_ts"]) for f in final.get("outlook", [])],
         "activity": final.get("activity", []), "models_used": final.get("models_used", {}),
     }
     store.append(C.FG_AGENT_STATE, pd.DataFrame([{"state_id": uid(), "saved_at": utcnow(), "state_json": json.dumps(new, default=str)}]))
