@@ -57,7 +57,8 @@ def fetch_air_history(start: datetime, end: datetime) -> pd.DataFrame:
     start, end = _utc_naive(start), _utc_naive(end)
     frames: list[pd.DataFrame] = []
     cur = start
-    while cur <= end:
+    failed_in_a_row = 0      # stop when the endpoint is down, or the backfill job times out
+    while cur <= end and failed_in_a_row < 5:
         nxt = min(end, cur + timedelta(days=HISTORY_CHUNK_DAYS - 1))
         p = {
             "lat": C.LAT, "lon": C.LON, "appid": C.OPENWEATHER_API_KEY,
@@ -65,6 +66,7 @@ def fetch_air_history(start: datetime, end: datetime) -> pd.DataFrame:
             "end": int(nxt.replace(tzinfo=timezone.utc).timestamp()),
         }
         j = get_json(f"{BASE}/air_pollution/history", p, retries=2, timeout=60)
+        failed_in_a_row = 0 if j else failed_in_a_row + 1
         if j and j.get("list"):
             frames.append(
                 pd.DataFrame(
