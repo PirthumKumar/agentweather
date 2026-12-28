@@ -16,14 +16,15 @@ SYSTEM = ("You write short, calm, practical public-safety alerts. Use ONLY the n
           "No medical diagnosis. Each message is 1-2 sentences, max 45 words. Reply with JSON only.")
  
  
-def run(forecast: dict, target_ts, prev_active: dict, llm: LLMClient, run_log: RunLog) -> dict:
-    hits = rules.evaluate(forecast)
+def run(forecast: dict, target_ts, prev_active: dict, llm: LLMClient, run_log: RunLog,
+        outlook: list[dict] | None = None) -> dict:
+    hits = rules.evaluate_outlook(outlook or [{**forecast, "target_ts": target_ts}])
     new = [h for h in hits if prev_active.get(h["rule_id"], {}).get("alert_level") != h["alert_level"]]
     texts: dict[str, dict] = {}
     source, model = "template", ""
     if new:
         user = json.dumps({
-            "city": C.CITY_NAME, "valid_for_local_time": str(target_ts + _off()),
+            "city": C.CITY_NAME, "period": "the next 24 hours (do not mention clock times or dates)",
             "alerts": [{"rule_id": h["rule_id"], "hazard": h["title"], "level": h["alert_level"],
                         "forecast_value": round(h["value"], 1), "unit": h["unit"], "threshold": h["threshold"]} for h in new],
             "audiences": AUDIENCES,
@@ -59,7 +60,9 @@ def run(forecast: dict, target_ts, prev_active: dict, llm: LLMClient, run_log: R
         else:
             msgs, src = prev_active[h["rule_id"]]["messages"], prev_active[h["rule_id"]].get("text_source", "template")
         active[h["rule_id"]] = {"alert_level": h["alert_level"], "messages": msgs, "text_source": src}
-        out_rows.append({"alert_id": uid(), "issued_at": now, "target_ts": target_ts, "rule_id": h["rule_id"],
+        active[h["rule_id"]]["peak_ts"] = str(h["peak_ts"])
+        out_rows.append({"alert_id": uid(), "issued_at": now, "target_ts": h["peak_ts"], "rule_id": h["rule_id"],
+                         "warned_hours": json.dumps([str(t) for t in h["hours"]]),
                          "metric_name": h["metric_name"], "alert_level": h["alert_level"], "title": h["title"],
                          "value": h["value"], "threshold": h["threshold"], "is_new": bool(is_new),
                          "message_public": msgs["public"], "message_sensitive": msgs["sensitive"],
@@ -68,8 +71,3 @@ def run(forecast: dict, target_ts, prev_active: dict, llm: LLMClient, run_log: R
         run_log.add(C.FG_ALERTS, **r)
     return {"alerts": out_rows, "active_alerts": active, "new_alert": bool(new),
             "message": (f"{len(hits)} active alert(s), {len(new)} new" if hits else "No hazards forecast")}
- 
- 
-def _off():
-    import pandas as pd
-    return pd.Timedelta(hours=C.LOCAL_UTC_OFFSET_HOURS)
