@@ -1,7 +1,6 @@
 """HISTORICAL BACKFILL: run the *same* fuse -> impute -> features -> targets code over past dates.
 
     python -m agentweather.pipelines.backfill --days 730
-    python -m agentweather.pipelines.backfill --days 60 --synthetic     # dev only, no API needed
 
 Targets are created by shifting 24 h ahead; the newest 24 rows keep NaN targets (forecast-only rows).
 
@@ -102,16 +101,11 @@ def restore_air_history(days: int = 730, step: int = 3, give_up: int = 5) -> int
     return total
 
 
-def run(days: int = 730, synthetic: bool = False) -> pd.DataFrame:
+def run(days: int = 730) -> pd.DataFrame:
     store = get_store()
     end = datetime.now(timezone.utc).date()
     start = end - timedelta(days=days)
-    if synthetic:
-        from ..synthetic import make_raw
-        raw = make_raw(days=days)
-        log.warning("USING SYNTHETIC DATA - for development only")
-    else:
-        raw = _fetch_all_raw(start, end)
+    raw = _fetch_all_raw(start, end)
 
     raw = conform_raw(raw)          # same columns + float types on every insert
     base = fuse(raw)[["ts"] + BASE_COLS + ["n_sources"]]
@@ -131,10 +125,9 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=730)
-    ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--air-only", action="store_true", help="only restore OpenWeather air history")
     a = ap.parse_args()
     if a.air_only:
         restore_air_history(a.days)
     else:
-        run(a.days, a.synthetic)
+        run(a.days)
