@@ -7,7 +7,7 @@ from agentweather.features.engineering import (BASE_COLS, FEATURE_COLS, TARGET_C
 from agentweather.features.fusion import fuse
 from agentweather.pipelines.feature_pipeline import keep_imputed_marks
 from agentweather.sources.aqi import pm25_to_aqi
-from agentweather.synthetic import make_raw
+from synthetic import make_raw
  
  
 def _base(days=30):
