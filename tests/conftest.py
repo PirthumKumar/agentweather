@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
  
 import pytest
+from synthetic import make_raw
  
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
  
@@ -23,8 +24,9 @@ def env(tmp_path, monkeypatch):
  
  
 @pytest.fixture()
-def backfilled(env):
+def backfilled(env, monkeypatch):
     from agentweather.pipelines import backfill
  
-    backfill.run(days=45, synthetic=True)
+    monkeypatch.setattr(backfill, "_fetch_all_raw", lambda start, end: make_raw(days=45))
+    backfill.run(days=45)
     return env
