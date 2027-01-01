@@ -6,7 +6,7 @@ from agentweather import config as C
 from agentweather.features.engineering import build_feature_table, contaminated_mask, time_split, training_frame
 from agentweather.features.fusion import fuse
 from agentweather.quality import assert_ready, check_feature_table, source_agreement
-from agentweather.synthetic import make_raw
+from synthetic import make_raw
 
 
 def _base(days=90):
